@@ -1,0 +1,2017 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GeschenkPlaner</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
+  <style>
+    body {
+      background-color: #f6efe2;
+      color: #292524;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+  </style>
+</head>
+<body class="min-h-screen antialiased">
+  <div id="app" class="min-h-screen"></div>
+
+  <script>
+    (function () {
+      const STORAGE_KEY = "geschenkplaner_store_v1";
+      const USER_NAME_KEY = "geschenkplaner_username_v1";
+      const NAME_ASKED_KEY = "geschenkplaner_name_asked_v1";
+      const UID_KEY = "geschenkplaner_uid_v1";
+      const ADMIN_MODE_KEY = "geschenkplaner_admin_mode_v1";
+      const ADMIN_PIN = "3108";
+
+      const firebaseConfig = {
+        apiKey: "AIzaSyBCM1iWlLcAIkKGtP7G3_mR1Mrdk0Dqk10",
+        authDomain: "geschenke-3be09.firebaseapp.com",
+        projectId: "geschenke-3be09",
+        storageBucket: "geschenke-3be09.firebasestorage.app",
+        messagingSenderId: "204630938030",
+        appId: "1:204630938030:web:fba80100cbca665ab8783f"
+      };
+
+      const APP_DOC_ID = "geschenke-3be09-shared-v1";
+      const STATUS_ORDER = ["Idee", "Gekauft", "Eingepackt"];
+
+      function makeId(prefix) {
+        return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+      }
+
+      function escapeHtml(value) {
+        return String(value ?? "")
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;")
+          .replace(/'/g, "&#39;");
+      }
+
+      function safeUrl(url) {
+        const trimmed = String(url || "").trim();
+        if (!trimmed) return "";
+        if (/^https?:\/\//i.test(trimmed)) return trimmed;
+        if (/^data:image\//i.test(trimmed)) return trimmed;
+        return `https://${trimmed}`;
+      }
+
+      function parsePrice(value) {
+        if (typeof value === "number") return Number.isFinite(value) && value >= 0 ? value : 0;
+        const cleaned = String(value || "")
+          .replace(/\s+/g, "")
+          .replace(/\u20ac/g, "")
+          .replace(/eur/i, "")
+          .replace(",", ".");
+        const num = parseFloat(cleaned);
+        return Number.isFinite(num) && num >= 0 ? Math.round(num * 100) / 100 : 0;
+      }
+
+      function formatEuro(num) {
+        return `${parsePrice(num).toFixed(2).replace(".", ",")} \u20ac`;
+      }
+
+      function formatGermanDate(dateStr) {
+        if (!dateStr) return "";
+        const parts = String(dateStr).split("-");
+        if (parts.length === 3) {
+          return `${parts[2]}.${parts[1]}.${parts[0]}`;
+        }
+        return String(dateStr);
+      }
+
+      function normalizeStatus(status) {
+        if (STATUS_ORDER.includes(status)) return status;
+        if (status === "Erledigt") return "Eingepackt";
+        if (status === "Offen") return "Idee";
+        return "Idee";
+      }
+
+      function normalizeUserKey(name) {
+        return String(name || "").trim().toLowerCase();
+      }
+
+      function getSortedGifts(gifts, hideStatusForUser = false) {
+        return (gifts || [])
+          .map((gift, idx) => ({ gift, idx }))
+          .sort((a, b) => {
+            if (!hideStatusForUser) {
+              const rankA = STATUS_ORDER.indexOf(normalizeStatus(a.gift.status));
+              const rankB = STATUS_ORDER.indexOf(normalizeStatus(b.gift.status));
+              const safeRankA = rankA === -1 ? STATUS_ORDER.length : rankA;
+              const safeRankB = rankB === -1 ? STATUS_ORDER.length : rankB;
+              if (safeRankA !== safeRankB) return safeRankA - safeRankB;
+            }
+            return a.idx - b.idx;
+          })
+          .map((item) => item.gift);
+      }
+
+      function sanitizeIcon(iconVal, fallback = "&#127873;") {
+        const raw = String(iconVal || "").trim();
+        if (!raw || raw.includes("\ufffd") || raw.includes("\u00f0") || raw.includes("\u00c3")) {
+          return fallback;
+        }
+        return raw;
+      }
+
+      function getDefaultStore() {
+        const defaultEventId = "event_weihnachten_2026";
+        const tessaId = "person_tessa";
+        return {
+          events: [
+            {
+              id: defaultEventId,
+              name: "Weihnachten",
+              date: "2026-12-24",
+              icon: "&#127876;",
+              isArchived: false,
+              people: [
+                {
+                  id: tessaId,
+                  name: "Tessa",
+                  avatar: "",
+                  budget: 50,
+                  gifts: [
+                    {
+                      id: "gift_tessa_1",
+                      title: "Buch ps du bist die beste",
+                      price: 12,
+                      status: "Idee",
+                      note: "",
+                      link: "",
+                      imageUrl: "",
+                      suggestedBy: "Anna"
+                    }
+                  ]
+                },
+                {
+                  id: "person_papa",
+                  name: "Papa",
+                  avatar: "",
+                  budget: 0,
+                  gifts: []
+                }
+              ]
+            }
+          ],
+          presence: {},
+          userPermissions: {},
+          userAliases: {},
+          hiddenUsers: []
+        };
+      }
+
+      function normalizePermissions(rawPerms) {
+        const result = {};
+        if (!rawPerms || typeof rawPerms !== "object") return result;
+        Object.entries(rawPerms).forEach(([key, val]) => {
+          const cleanKey = normalizeUserKey(key);
+          if (!cleanKey) return;
+          if (typeof val === "boolean") {
+            result[cleanKey] = { seeStatus: val };
+          } else if (val && typeof val === "object") {
+            result[cleanKey] = {
+              seeStatus: val.seeStatus !== false
+            };
+          }
+        });
+        return result;
+      }
+
+      function normalizeAliases(rawAliases) {
+        const result = {};
+        if (!rawAliases || typeof rawAliases !== "object") return result;
+        Object.entries(rawAliases).forEach(([rawFrom, rawTo]) => {
+          const fromKey = normalizeUserKey(rawFrom);
+          const toName = String(rawTo || "").trim();
+          if (fromKey && toName) {
+            result[fromKey] = toName;
+          }
+        });
+        return result;
+      }
+
+      function normalizeHiddenUsers(rawHidden) {
+        if (!Array.isArray(rawHidden)) return [];
+        const set = new Set();
+        rawHidden.forEach((item) => {
+          const k = normalizeUserKey(item);
+          if (k) set.add(k);
+        });
+        return Array.from(set);
+      }
+
+      function resolveDisplayName(rawName, aliasesObj = null) {
+        const aliases = aliasesObj || state?.store?.userAliases || {};
+        const clean = String(rawName || "").trim() || "Benutzer";
+        const key = normalizeUserKey(clean);
+        if (key && aliases[key]) {
+          return aliases[key];
+        }
+        return clean;
+      }
+
+      function normalizeStore(raw) {
+        const fallback = getDefaultStore();
+        if (!raw || typeof raw !== "object" || !Array.isArray(raw.events) || raw.events.length === 0) {
+          return fallback;
+        }
+
+        const events = raw.events
+          .filter((ev) => ev && typeof ev === "object")
+          .map((ev, idx) => {
+            const people = Array.isArray(ev.people)
+              ? ev.people
+                  .filter((p) => p && typeof p === "object")
+                  .map((p, pIdx) => {
+                    const gifts = Array.isArray(p.gifts)
+                      ? p.gifts
+                          .filter((g) => g && typeof g === "object")
+                          .map((g, gIdx) => ({
+                            id: String(g.id || `gift_${idx}_${pIdx}_${gIdx}`),
+                            title: String(g.title || "Geschenkidee").trim() || "Geschenkidee",
+                            price: parsePrice(g.price),
+                            status: normalizeStatus(g.status),
+                            note: String(g.note || "").trim(),
+                            link: String(g.link || "").trim(),
+                            imageUrl: String(g.imageUrl || "").trim(),
+                            suggestedBy: String(g.suggestedBy || "Benutzer").trim() || "Benutzer"
+                          }))
+                      : [];
+                    return {
+                      id: String(p.id || `person_${idx}_${pIdx}`),
+                      name: String(p.name || "Person").trim() || "Person",
+                      avatar: String(p.avatar || "").trim(),
+                      budget: parsePrice(p.budget),
+                      gifts
+                    };
+                  })
+              : [];
+
+            return {
+              id: String(ev.id || `event_${idx}`),
+              name: String(ev.name || "Anlass").trim() || "Anlass",
+              date: String(ev.date || "").trim(),
+              icon: sanitizeIcon(ev.icon, "&#127873;"),
+              isArchived: Boolean(ev.isArchived),
+              people
+            };
+          });
+
+        return {
+          events: events.length > 0 ? events : fallback.events,
+          presence: raw.presence && typeof raw.presence === "object" ? raw.presence : {},
+          userPermissions: normalizePermissions(raw.userPermissions),
+          userAliases: normalizeAliases(raw.userAliases),
+          hiddenUsers: normalizeHiddenUsers(raw.hiddenUsers)
+        };
+      }
+
+      function loadLocalStore() {
+        try {
+          const raw = localStorage.getItem(STORAGE_KEY);
+          if (!raw) return getDefaultStore();
+          return normalizeStore(JSON.parse(raw));
+        } catch (err) {
+          return getDefaultStore();
+        }
+      }
+
+      function saveLocalStore(store) {
+        try {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(store));
+        } catch (err) {
+          console.warn("Lokaler Speicher voll oder blockiert:", err);
+        }
+      }
+
+      function getOrCreateUid() {
+        try {
+          let uid = localStorage.getItem(UID_KEY);
+          if (!uid) {
+            uid = makeId("u");
+            localStorage.setItem(UID_KEY, uid);
+          }
+          return uid;
+        } catch (err) {
+          return makeId("u");
+        }
+      }
+
+      function getOrCreateUserName() {
+        try {
+          const saved = localStorage.getItem(USER_NAME_KEY);
+          if (saved && saved.trim()) return saved.trim();
+        } catch (err) {}
+        return "Benutzer";
+      }
+
+      function hasAskedNameBefore() {
+        try {
+          return localStorage.getItem(NAME_ASKED_KEY) === "1";
+        } catch (err) {
+          return false;
+        }
+      }
+
+      function markNameAsked() {
+        try {
+          localStorage.setItem(NAME_ASKED_KEY, "1");
+        } catch (err) {}
+      }
+
+      function loadAdminMode() {
+        try {
+          return localStorage.getItem(ADMIN_MODE_KEY) === "1";
+        } catch (err) {
+          return false;
+        }
+      }
+
+      function saveAdminMode(enabled) {
+        try {
+          localStorage.setItem(ADMIN_MODE_KEY, enabled ? "1" : "0");
+        } catch (err) {}
+      }
+
+      const initialStore = loadLocalStore();
+      const initialAdminMode = loadAdminMode();
+      const initialName = initialAdminMode ? "Anna" : getOrCreateUserName();
+      const shouldPromptWelcomeName = !initialAdminMode && !hasAskedNameBefore() && normalizeUserKey(initialName) === "benutzer";
+
+      const state = {
+        uid: getOrCreateUid(),
+        userName: initialName,
+        welcomeModalOpen: shouldPromptWelcomeName,
+        adminMode: initialAdminMode,
+        store: initialStore,
+        activeEventId: initialStore.events[0]?.id || "",
+        expandedPeople: { [initialStore.events[0]?.people?.[0]?.id || ""]: true },
+        sidebarOpen: false,
+        showArchive: false,
+        editingBudgetPersonId: null,
+        addingGiftPersonId: null,
+        editingGiftId: null,
+        editingAliasKey: null,
+        adminPinPromptOpen: false,
+        adminPinError: "",
+        syncStatus: "Lokal",
+        isApplyingRemote: false
+      };
+
+      let firestoreDocRef = null;
+
+      function unhideUserKey(key) {
+        const clean = normalizeUserKey(key);
+        if (!clean || !Array.isArray(state.store.hiddenUsers)) return;
+        state.store.hiddenUsers = state.store.hiddenUsers.filter((item) => item !== clean);
+      }
+
+      function removeUserFromAdminList(targetKey) {
+        const cleanKey = normalizeUserKey(targetKey);
+        if (!cleanKey) return;
+
+        if (state.store.userPermissions && typeof state.store.userPermissions === "object") {
+          delete state.store.userPermissions[cleanKey];
+        }
+
+        if (state.store.userAliases && typeof state.store.userAliases === "object") {
+          delete state.store.userAliases[cleanKey];
+          Object.entries(state.store.userAliases).forEach(([fromKey, toName]) => {
+            if (normalizeUserKey(toName) === cleanKey) {
+              delete state.store.userAliases[fromKey];
+            }
+          });
+        }
+
+        if (state.store.presence && typeof state.store.presence === "object") {
+          Object.entries(state.store.presence).forEach(([uid, info]) => {
+            const pName = info && typeof info === "object" ? resolveDisplayName(info.name) : "";
+            if (normalizeUserKey(pName) === cleanKey || normalizeUserKey(info?.name) === cleanKey) {
+              delete state.store.presence[uid];
+            }
+          });
+        }
+
+        const hiddenSet = new Set(normalizeHiddenUsers(state.store.hiddenUsers));
+        hiddenSet.add(cleanKey);
+        state.store.hiddenUsers = Array.from(hiddenSet);
+
+        if (state.editingAliasKey === cleanKey) {
+          state.editingAliasKey = null;
+        }
+      }
+
+      function applyAliasMappingToStore(oldKey, newName) {
+        const cleanOldKey = normalizeUserKey(oldKey);
+        const cleanNewName = String(newName || "").trim();
+        const newKey = normalizeUserKey(cleanNewName);
+        if (!cleanOldKey || !cleanNewName || !newKey) return;
+
+        if (!state.store.userAliases || typeof state.store.userAliases !== "object") {
+          state.store.userAliases = {};
+        }
+        if (!state.store.userPermissions || typeof state.store.userPermissions !== "object") {
+          state.store.userPermissions = {};
+        }
+
+        const oldPerm = Object.prototype.hasOwnProperty.call(state.store.userPermissions, cleanOldKey)
+          ? state.store.userPermissions[cleanOldKey]
+          : null;
+        const targetPerm = Object.prototype.hasOwnProperty.call(state.store.userPermissions, newKey)
+          ? state.store.userPermissions[newKey]
+          : null;
+
+        if (oldPerm && !targetPerm) {
+          state.store.userPermissions[newKey] = { seeStatus: oldPerm.seeStatus !== false };
+        }
+        if (cleanOldKey !== newKey) {
+          state.store.userAliases[cleanOldKey] = cleanNewName;
+        }
+
+        unhideUserKey(newKey);
+
+        if (state.store.presence && typeof state.store.presence === "object") {
+          Object.values(state.store.presence).forEach((info) => {
+            if (info && typeof info === "object" && normalizeUserKey(info.name) === cleanOldKey) {
+              info.name = cleanNewName;
+            }
+          });
+        }
+
+        (state.store.events || []).forEach((ev) => {
+          (ev.people || []).forEach((person) => {
+            (person.gifts || []).forEach((gift) => {
+              if (normalizeUserKey(gift.suggestedBy) === cleanOldKey) {
+                gift.suggestedBy = cleanNewName;
+              }
+            });
+          });
+        });
+
+        if (normalizeUserKey(state.userName) === cleanOldKey) {
+          state.userName = cleanNewName;
+          try {
+            localStorage.setItem(USER_NAME_KEY, cleanNewName);
+          } catch (err) {}
+        }
+      }
+
+      function canUserSeeStatus(userName) {
+        if (state.adminMode) return true;
+        const resolved = resolveDisplayName(userName || state.userName);
+        const key = normalizeUserKey(resolved);
+        const rawKey = normalizeUserKey(userName || state.userName);
+        const perms = state.store.userPermissions || {};
+
+        if (key && Object.prototype.hasOwnProperty.call(perms, key)) {
+          return perms[key].seeStatus !== false;
+        }
+        if (rawKey && Object.prototype.hasOwnProperty.call(perms, rawKey)) {
+          return perms[rawKey].seeStatus !== false;
+        }
+        return true;
+      }
+
+      function getKnownUsersForPermissions() {
+        const map = new Map();
+        const hiddenSet = new Set(normalizeHiddenUsers(state.store.hiddenUsers));
+
+        const addName = (rawName, forceInclude = false) => {
+          const clean = String(rawName || "").trim();
+          if (!clean) return;
+          const displayName = resolveDisplayName(clean);
+          const key = normalizeUserKey(displayName);
+          if (!key) return;
+          if (!forceInclude && hiddenSet.has(key)) return;
+          if (!map.has(key)) {
+            map.set(key, {
+              key,
+              name: displayName,
+              rawName: clean,
+              seeStatus: canUserSeeStatus(displayName)
+            });
+          }
+        };
+
+        addName(state.userName, true);
+
+        Object.values(state.store.presence || {}).forEach((info) => {
+          if (info && typeof info === "object" && info.name) {
+            addName(info.name);
+          }
+        });
+
+        (state.store.events || []).forEach((ev) => {
+          (ev.people || []).forEach((p) => {
+            (p.gifts || []).forEach((gift) => {
+              if (gift.suggestedBy) addName(gift.suggestedBy);
+            });
+          });
+        });
+
+        Object.keys(state.store.userPermissions || {}).forEach((key) => {
+          if (!hiddenSet.has(key) && !map.has(key)) {
+            const label = resolveDisplayName(key.charAt(0).toUpperCase() + key.slice(1));
+            map.set(key, {
+              key,
+              name: label,
+              rawName: label,
+              seeStatus: state.store.userPermissions[key]?.seeStatus !== false
+            });
+          }
+        });
+
+        return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name, "de"));
+      }
+
+      function getCurrentEvent() {
+        const found = state.store.events.find((e) => e.id === state.activeEventId);
+        if (found) return found;
+        const firstActive = state.store.events.find((e) => !e.isArchived) || state.store.events[0];
+        if (firstActive) {
+          state.activeEventId = firstActive.id;
+          return firstActive;
+        }
+        return null;
+      }
+
+      function getGiftStats(gift) {
+        const price = parsePrice(gift.price);
+        if (gift.status === "Gekauft" || gift.status === "Eingepackt") {
+          return { spent: price, open: 0 };
+        }
+        return { spent: 0, open: price };
+      }
+
+      function getPersonStats(person, hideStatusForUser = false) {
+        let spent = 0;
+        let open = 0;
+        let allIdeasSum = 0;
+        (person.gifts || []).forEach((g) => {
+          allIdeasSum += parsePrice(g.price);
+          const s = getGiftStats(g);
+          spent += s.spent;
+          open += s.open;
+        });
+        if (hideStatusForUser) {
+          spent = 0;
+          open = allIdeasSum;
+        }
+        const budget = parsePrice(person.budget);
+        const total = budget > 0 ? budget : spent + open;
+        const percent = total > 0 ? Math.min(100, Math.round((spent / total) * 100)) : 0;
+        return {
+          spent,
+          open,
+          budget,
+          percent,
+          count: (person.gifts || []).length
+        };
+      }
+
+      function getEventStats(event, hideStatusForUser = false) {
+        let spent = 0;
+        let open = 0;
+        let budgetSum = 0;
+        (event.people || []).forEach((p) => {
+          const ps = getPersonStats(p, hideStatusForUser);
+          spent += ps.spent;
+          open += ps.open;
+          budgetSum += ps.budget;
+        });
+        return { spent, open, budgetSum };
+      }
+
+      function getOnlineUsers() {
+        const now = Date.now();
+        const presence = state.store.presence || {};
+        const active = [];
+
+        Object.entries(presence).forEach(([uid, info]) => {
+          if (!info || typeof info !== "object") return;
+          const lastSeen = Number(info.lastSeen || 0);
+          if (uid === state.uid || now - lastSeen < 90000) {
+            const baseName = uid === state.uid
+              ? (state.userName || "Benutzer").trim() || "Benutzer"
+              : String(info.name || "Benutzer").trim() || "Benutzer";
+            const name = resolveDisplayName(baseName);
+            active.push({ uid, name });
+          }
+        });
+
+        if (!active.some((u) => u.uid === state.uid)) {
+          active.unshift({ uid: state.uid, name: resolveDisplayName(state.userName || "Benutzer") });
+        }
+
+        return active;
+      }
+
+      function touchPresence(customName) {
+        const enteredName = (customName ?? state.userName ?? "Benutzer").trim() || "Benutzer";
+        const resolvedName = resolveDisplayName(enteredName);
+        state.userName = resolvedName;
+        unhideUserKey(resolvedName);
+        try {
+          localStorage.setItem(USER_NAME_KEY, resolvedName);
+        } catch (err) {}
+
+        if (!state.store.presence || typeof state.store.presence !== "object") {
+          state.store.presence = {};
+        }
+        state.store.presence[state.uid] = {
+          name: resolvedName,
+          lastSeen: Date.now()
+        };
+        saveLocalStore(state.store);
+      }
+
+      function persistStore(shouldSyncCloud = true) {
+        saveLocalStore(state.store);
+        if (shouldSyncCloud && firestoreDocRef && !state.isApplyingRemote) {
+          state.syncStatus = "Speichert...";
+          const payload = {
+            events: state.store.events,
+            presence: state.store.presence || {},
+            userPermissions: state.store.userPermissions || {},
+            userAliases: state.store.userAliases || {},
+            hiddenUsers: state.store.hiddenUsers || [],
+            updatedAt: Date.now()
+          };
+          firestoreDocRef
+            .set(payload, { merge: true })
+            .then(() => {
+              state.syncStatus = "Live-Cloud";
+              updateSyncBadgeOnly();
+            })
+            .catch((err) => {
+              console.warn("Cloud-Schreibfehler:", err);
+              state.syncStatus = "Lokal";
+              updateSyncBadgeOnly();
+            });
+        }
+      }
+
+      function updateSyncBadgeOnly() {
+        const el = document.getElementById("sync-status-badge");
+        if (el) {
+          el.textContent = state.syncStatus;
+        }
+      }
+
+      function initCloudSync() {
+        try {
+          if (!window.firebase || !window.firebase.firestore) {
+            state.syncStatus = "Lokal";
+            return;
+          }
+          if (!firebase.apps.length) {
+            firebase.initializeApp(firebaseConfig);
+          }
+          const db = firebase.firestore();
+          firestoreDocRef = db.collection("geschenke_planer_rooms").doc(APP_DOC_ID);
+
+          touchPresence();
+          firestoreDocRef
+            .set(
+              {
+                presence: {
+                  [state.uid]: {
+                    name: state.userName,
+                    lastSeen: Date.now()
+                  }
+                },
+                userPermissions: state.store.userPermissions || {},
+                userAliases: state.store.userAliases || {},
+                hiddenUsers: state.store.hiddenUsers || [],
+                updatedAt: Date.now()
+              },
+              { merge: true }
+            )
+            .catch(() => {});
+
+          firestoreDocRef.onSnapshot(
+            (docSnap) => {
+              if (!docSnap.exists) {
+                firestoreDocRef
+                  .set({
+                    events: state.store.events,
+                    presence: state.store.presence || {},
+                    userPermissions: state.store.userPermissions || {},
+                    userAliases: state.store.userAliases || {},
+                    hiddenUsers: state.store.hiddenUsers || []
+                  })
+                  .catch(() => {});
+                state.syncStatus = "Live-Cloud";
+                updateSyncBadgeOnly();
+                return;
+              }
+
+              const data = docSnap.data() || {};
+              if (!Array.isArray(data.events) || data.events.length === 0) {
+                state.syncStatus = "Live-Cloud";
+                updateSyncBadgeOnly();
+                return;
+              }
+
+              const activeTag = document.activeElement?.tagName;
+              if (activeTag === "INPUT" || activeTag === "TEXTAREA" || activeTag === "SELECT") {
+                state.syncStatus = "Live-Cloud";
+                updateSyncBadgeOnly();
+                return;
+              }
+
+              state.isApplyingRemote = true;
+              const normalized = normalizeStore(data);
+              if (state.store.presence && state.store.presence[state.uid]) {
+                normalized.presence[state.uid] = state.store.presence[state.uid];
+              }
+              state.store = normalized;
+              const updatedSelfName = resolveDisplayName(state.userName, state.store.userAliases);
+              if (updatedSelfName !== state.userName) {
+                state.userName = updatedSelfName;
+                try {
+                  localStorage.setItem(USER_NAME_KEY, updatedSelfName);
+                } catch (err) {}
+              }
+              saveLocalStore(state.store);
+              state.syncStatus = "Live-Cloud";
+              state.isApplyingRemote = false;
+              render();
+            },
+            (err) => {
+              console.warn("Firestore Listener Fehler:", err);
+              state.syncStatus = "Lokal";
+              updateSyncBadgeOnly();
+            }
+          );
+
+          setInterval(() => {
+            touchPresence();
+            if (firestoreDocRef) {
+              firestoreDocRef
+                .set(
+                  {
+                    presence: {
+                      [state.uid]: {
+                        name: state.userName,
+                        lastSeen: Date.now()
+                      }
+                    }
+                  },
+                  { merge: true }
+                )
+                .catch(() => {});
+            }
+            const onlineBadge = document.getElementById("online-users-badge");
+            if (onlineBadge) {
+              onlineBadge.innerHTML = renderOnlineUsersInner();
+            }
+          }, 25000);
+        } catch (err) {
+          console.warn("Cloud-Initialisierung fehlgeschlagen:", err);
+          state.syncStatus = "Lokal";
+        }
+      }
+
+      function shrinkImageFile(file, maxSize = 180) {
+        return new Promise((resolve) => {
+          if (!file) return resolve("");
+          const reader = new FileReader();
+          reader.onload = (ev) => {
+            const img = new Image();
+            img.onload = () => {
+              const canvas = document.createElement("canvas");
+              let w = img.width;
+              let h = img.height;
+              if (w > h) {
+                if (w > maxSize) {
+                  h = Math.round((h * maxSize) / w);
+                  w = maxSize;
+                }
+              } else if (h > maxSize) {
+                w = Math.round((w * maxSize) / h);
+                h = maxSize;
+              }
+              canvas.width = Math.max(1, w);
+              canvas.height = Math.max(1, h);
+              const ctx = canvas.getContext("2d");
+              ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+              resolve(canvas.toDataURL("image/jpeg", 0.72));
+            };
+            img.onerror = () => resolve("");
+            img.src = ev.target.result;
+          };
+          reader.onerror = () => resolve("");
+          reader.readAsDataURL(file);
+        });
+      }
+
+      function renderWelcomeNameModal() {
+        if (!state.welcomeModalOpen) return "";
+        return `
+          <div class="fixed inset-0 z-50 bg-black/45 backdrop-blur-2xs flex items-center justify-center p-4">
+            <form id="welcome-name-form" class="w-full max-w-sm rounded-3xl bg-[#fbf7ef] border border-[#e2d3b5] p-6 shadow-xl space-y-4">
+              <div class="flex items-center gap-2.5">
+                <span class="text-2xl">&#127873;</span>
+                <div>
+                  <h2 class="text-base font-extrabold text-stone-900">Wie hei&szlig;t du?</h2>
+                  <p class="text-xs text-stone-600">Damit wir deine Ideen und Ansicht zuordnen k&ouml;nnen.</p>
+                </div>
+              </div>
+
+              <div>
+                <label for="welcome-name-input" class="block text-[11px] font-bold uppercase tracking-wider text-stone-500 mb-1.5">Dein Name</label>
+                <input
+                  id="welcome-name-input"
+                  type="text"
+                  required
+                  placeholder="z. B. Lisa"
+                  class="w-full px-3.5 py-2.5 rounded-xl border border-[#d9c7a4] bg-white text-sm font-semibold text-stone-900 focus:outline-none focus:ring-2 focus:ring-amber-700"
+                />
+              </div>
+
+              <div class="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  id="skip-welcome-name-btn"
+                  class="px-3.5 py-2 rounded-xl bg-stone-200/80 hover:bg-stone-200 text-stone-700 text-xs font-bold"
+                >
+                  Sp&auml;ter
+                </button>
+                <button
+                  type="submit"
+                  class="px-4 py-2 rounded-xl bg-amber-800 hover:bg-amber-900 text-white text-xs font-extrabold"
+                >
+                  Weiter
+                </button>
+              </div>
+            </form>
+          </div>
+        `;
+      }
+
+      function renderOnlineUsersInner() {
+        const users = getOnlineUsers();
+        const names = users
+          .map((u) => (u.uid === state.uid ? `${u.name} (Du)` : u.name))
+          .join(", ");
+        return `
+          <span class="inline-flex items-center gap-1.5 text-[11px] font-extrabold text-emerald-800">
+            <span class="w-2 h-2 rounded-full bg-emerald-500 inline-block"></span>
+            Online (${users.length})
+          </span>
+          <span class="block text-[11px] text-stone-700 truncate max-w-[140px] sm:max-w-[190px]">${escapeHtml(names)}</span>
+        `;
+      }
+
+      function renderAdminUserPermissions() {
+        if (!state.adminMode) return "";
+        const users = getKnownUsersForPermissions();
+        const selfKey = normalizeUserKey(state.userName || "Anna");
+
+        return `
+          <div class="pt-3 border-t border-[#e5d8bf] space-y-2.5">
+            <div>
+              <div class="text-[11px] font-bold uppercase tracking-wider text-stone-500">Benutzer &amp; Status-Sichtbarkeit</div>
+              <p class="text-[11px] text-stone-500 mt-0.5">Benenne Nutzer um, entferne Eintr&auml;ge oder steuere die Status-Ansicht.</p>
+            </div>
+
+            <form id="add-permission-user-form" class="flex gap-1.5">
+              <input
+                id="perm-user-name-input"
+                type="text"
+                placeholder="Neuer Benutzername..."
+                class="flex-1 min-w-0 px-2.5 py-1.5 rounded-xl border border-[#dfd0b4] bg-white text-xs focus:outline-none focus:ring-2 focus:ring-amber-600"
+              />
+              <button
+                type="submit"
+                class="px-2.5 py-1.5 rounded-xl bg-stone-800 text-white text-xs font-bold flex-shrink-0"
+              >+ Nutzer</button>
+            </form>
+
+            <div class="space-y-1.5">
+              ${users.map((u) => {
+                const isEditingName = state.editingAliasKey === u.key;
+                const canRemove = u.key !== selfKey;
+                return `
+                  <div class="p-2.5 rounded-xl bg-white border border-[#e7dac0] space-y-2">
+                    ${isEditingName
+                      ? `<div class="flex gap-1.5">
+                          <input
+                            type="text"
+                            data-alias-input="${escapeHtml(u.key)}"
+                            value="${escapeHtml(u.name)}"
+                            placeholder="Echter Name..."
+                            class="flex-1 min-w-0 px-2 py-1 rounded-lg border border-[#d6c29c] bg-[#fdfaf4] text-xs font-bold"
+                          />
+                          <button
+                            type="button"
+                            data-save-alias="${escapeHtml(u.key)}"
+                            class="px-2.5 py-1 rounded-lg bg-amber-800 text-white text-[11px] font-bold flex-shrink-0"
+                          >OK</button>
+                          <button
+                            type="button"
+                            data-cancel-alias
+                            class="px-2 py-1 rounded-lg bg-stone-200 text-stone-700 text-[11px] font-bold flex-shrink-0"
+                          >&#10005;</button>
+                        </div>`
+                      : `<div class="flex items-center justify-between gap-2">
+                          <div class="min-w-0">
+                            <div class="flex items-center gap-2 flex-wrap">
+                              <span class="text-xs font-bold text-stone-900 truncate">${escapeHtml(u.name)}</span>
+                              <button
+                                type="button"
+                                data-start-edit-alias="${escapeHtml(u.key)}"
+                                class="text-[10px] font-bold text-amber-800 hover:underline flex-shrink-0"
+                              >Umbenennen</button>
+                              ${canRemove
+                                ? `<button
+                                    type="button"
+                                    data-remove-admin-user="${escapeHtml(u.key)}"
+                                    class="text-[10px] font-medium text-stone-500 hover:text-stone-700 hover:underline flex-shrink-0"
+                                  >Entfernen</button>`
+                                : ""}
+                            </div>
+                            <div class="text-[10px] text-stone-500">${u.seeStatus ? "Sieht Status (Gekauft/Eingepackt)" : "Nur Liste ohne Status"}</div>
+                          </div>
+                          <button
+                            type="button"
+                            data-toggle-user-status="${escapeHtml(u.key)}"
+                            class="px-2.5 py-1 rounded-lg text-[11px] font-bold border flex-shrink-0 ${u.seeStatus ? "bg-emerald-50 text-emerald-900 border-emerald-200" : "bg-stone-100 text-stone-700 border-stone-200"}"
+                          >
+                            ${u.seeStatus ? "Status an" : "Ohne Status"}
+                          </button>
+                        </div>`}
+                  </div>
+                `;
+              }).join("")}
+            </div>
+          </div>
+        `;
+      }
+
+      function renderSidebar(currentEvent) {
+        const activeEvents = state.store.events.filter((e) => !e.isArchived);
+        const archivedEvents = state.store.events.filter((e) => e.isArchived);
+        const icons = [
+          "&#127873;",
+          "&#127876;",
+          "&#127874;",
+          "&#128118;",
+          "&#128141;",
+          "&#127891;",
+          "&#127799;",
+          "&#129346;"
+        ];
+
+        return `
+          ${state.sidebarOpen ? `<div id="sidebar-backdrop" class="fixed inset-0 bg-black/40 z-30 md:hidden"></div>` : ""}
+          <aside class="fixed inset-y-0 left-0 z-40 w-80 max-w-[88vw] bg-[#fbf7ef] border-r border-[#e5d8bf] transform transition-transform duration-200 flex flex-col ${state.sidebarOpen ? "translate-x-0" : "-translate-x-full"} md:relative md:translate-x-0">
+            <div class="p-4 border-b border-[#e5d8bf] flex items-center justify-between bg-[#f2e5cb]">
+              <div class="flex items-center gap-2">
+                <span class="text-xl">&#127873;</span>
+                <div>
+                  <h1 class="text-base font-extrabold text-stone-900 leading-tight">GeschenkPlaner</h1>
+                  <p class="text-[11px] text-stone-600">Familien &amp; Freunde</p>
+                </div>
+              </div>
+              <button type="button" id="close-sidebar-btn" class="md:hidden px-2.5 py-1 rounded-lg bg-white/80 text-stone-700 text-xs font-bold">&#10005;</button>
+            </div>
+
+            <div class="p-4 border-b border-[#e5d8bf] space-y-2 bg-[#fdfaf4]">
+              <label for="username-input" class="block text-[11px] font-bold uppercase tracking-wider text-stone-500">Dein Name</label>
+              <div class="flex gap-2">
+                <input
+                  id="username-input"
+                  type="text"
+                  value="${escapeHtml(state.userName)}"
+                  placeholder="Dein Name..."
+                  class="flex-1 px-3 py-2 rounded-xl border border-[#dfd0b4] bg-white text-sm font-medium focus:outline-none focus:ring-2 focus:ring-amber-600"
+                />
+                <button
+                  type="button"
+                  id="save-username-btn"
+                  class="px-3 py-2 rounded-xl bg-stone-800 text-white text-xs font-bold hover:bg-stone-900"
+                >OK</button>
+              </div>
+            </div>
+
+            <div class="p-4 border-b border-[#e5d8bf] bg-[#fbf6ec]">
+              <div class="flex items-center justify-between gap-3">
+                <div>
+                  <div class="text-xs font-extrabold text-stone-900">Admin-Modus</div>
+                  <div class="text-[11px] text-stone-500">${state.adminMode ? "Aktiv: Personen &amp; Anl&auml;sse verwalten" : "Aus: PIN erforderlich"}</div>
+                </div>
+                <button
+                  type="button"
+                  id="toggle-admin-btn"
+                  class="px-3 py-1.5 rounded-xl text-xs font-extrabold border transition-colors ${state.adminMode ? "bg-amber-800 text-white border-amber-900" : "bg-white text-stone-700 border-[#dfd0b4] hover:bg-[#f4ead6]"}"
+                >
+                  ${state.adminMode ? "Aus" : "Aktivieren"}
+                </button>
+              </div>
+              ${state.adminPinPromptOpen && !state.adminMode
+                ? `<div class="mt-3 pt-3 border-t border-[#e8dcc4] space-y-2">
+                    <label for="admin-pin-input" class="block text-[11px] font-bold text-stone-700">Admin-PIN eingeben</label>
+                    <div class="flex gap-2">
+                      <input
+                        id="admin-pin-input"
+                        type="password"
+                        inputmode="numeric"
+                        placeholder="PIN..."
+                        class="flex-1 px-3 py-1.5 rounded-xl border border-[#d6c29c] bg-white text-xs font-bold focus:outline-none focus:ring-2 focus:ring-amber-600"
+                      />
+                      <button
+                        type="button"
+                        id="confirm-admin-pin-btn"
+                        class="px-3 py-1.5 rounded-xl bg-amber-800 text-white text-xs font-bold"
+                      >OK</button>
+                    </div>
+                    ${state.adminPinError
+                      ? `<p class="text-[11px] font-semibold text-stone-700">${escapeHtml(state.adminPinError)}</p>`
+                      : ""}
+                  </div>`
+                : ""}
+            </div>
+
+            <div class="flex-1 overflow-y-auto p-4 space-y-5">
+              <div>
+                <div class="text-[11px] font-bold uppercase tracking-wider text-stone-500 mb-2">Anl&auml;sse</div>
+                <div class="space-y-1.5">
+                  ${activeEvents
+                    .map((ev) => {
+                      const isSelected = currentEvent && currentEvent.id === ev.id;
+                      return `
+                        <div class="flex items-center justify-between gap-1 rounded-xl px-3 py-2.5 ${isSelected ? "bg-[#f3dfb6] text-stone-950 font-bold shadow-xs" : "hover:bg-[#f5ebd6] text-stone-700"}">
+                          <button type="button" data-select-event="${escapeHtml(ev.id)}" class="flex items-center gap-2.5 flex-1 min-w-0 text-left">
+                            <span class="text-base flex-shrink-0">${sanitizeIcon(ev.icon, "&#127873;")}</span>
+                            <span class="truncate text-sm">${escapeHtml(ev.name)}</span>
+                            ${ev.date ? `<span class="text-[11px] text-stone-500 flex-shrink-0">${escapeHtml(formatGermanDate(ev.date))}</span>` : ""}
+                          </button>
+                          ${state.adminMode
+                            ? `<div class="flex items-center gap-1 flex-shrink-0">
+                                <button type="button" data-archive-event="${escapeHtml(ev.id)}" title="Archivieren" class="px-1.5 py-1 text-xs rounded hover:bg-amber-200/70 text-stone-600">&#128230;</button>
+                                ${state.store.events.length > 1 ? `<button type="button" data-delete-event="${escapeHtml(ev.id)}" title="L&ouml;schen" class="px-1.5 py-1 text-xs rounded hover:bg-stone-200/70 text-stone-500">&#10005;</button>` : ""}
+                              </div>`
+                            : ""}
+                        </div>
+                      `;
+                    })
+                    .join("")}
+                </div>
+              </div>
+
+              ${archivedEvents.length > 0
+                ? `
+                  <div class="pt-3 border-t border-[#e5d8bf]">
+                    <button type="button" id="toggle-archive-btn" class="w-full flex items-center justify-between text-[11px] font-bold uppercase tracking-wider text-stone-500 mb-2">
+                      <span>Archiv (${archivedEvents.length})</span>
+                      <span>${state.showArchive ? "&#9650;" : "&#9660;"}</span>
+                    </button>
+                    ${state.showArchive
+                      ? `<div class="space-y-1.5">
+                          ${archivedEvents
+                            .map(
+                              (ev) => `
+                            <div class="flex items-center justify-between gap-2 rounded-xl px-3 py-2 bg-[#f3ece0] text-stone-600 text-xs">
+                              <button type="button" data-select-event="${escapeHtml(ev.id)}" class="truncate text-left flex-1">${sanitizeIcon(ev.icon, "&#127873;")} ${escapeHtml(ev.name)}</button>
+                              ${state.adminMode ? `<button type="button" data-unarchive-event="${escapeHtml(ev.id)}" class="px-2 py-1 rounded bg-white border border-[#dfd0b4] text-[11px] font-bold">Aktivieren</button>` : ""}
+                            </div>
+                          `
+                            )
+                            .join("")}
+                        </div>`
+                      : ""}
+                  </div>
+                `
+                : ""}
+
+              ${renderAdminUserPermissions()}
+
+              ${state.adminMode
+                ? `<form id="create-event-form" class="pt-3 border-t border-[#e5d8bf] space-y-2.5">
+                    <div class="text-[11px] font-bold uppercase tracking-wider text-stone-500">Neuer Anlass</div>
+                    <input
+                      id="new-event-name"
+                      type="text"
+                      required
+                      placeholder="z. B. Geburtstag"
+                      class="w-full px-3 py-2 rounded-xl border border-[#dfd0b4] bg-white text-sm focus:outline-none focus:ring-2 focus:ring-amber-600"
+                    />
+                    <div class="flex gap-2">
+                      <input
+                        id="new-event-date"
+                        type="date"
+                        class="flex-1 px-3 py-2 rounded-xl border border-[#dfd0b4] bg-white text-xs text-stone-700 focus:outline-none focus:ring-2 focus:ring-amber-600"
+                      />
+                      <select
+                        id="new-event-icon"
+                        class="px-2.5 py-2 rounded-xl border border-[#dfd0b4] bg-white text-sm"
+                      >
+                        ${icons.map((ic) => `<option value="${ic}">${ic}</option>`).join("")}
+                      </select>
+                    </div>
+                    <button
+                      type="submit"
+                      class="w-full py-2.5 px-4 rounded-xl bg-amber-800 hover:bg-amber-900 text-white text-xs font-extrabold tracking-wide"
+                    >
+                      + Anlass anlegen
+                    </button>
+                  </form>`
+                : ""}
+            </div>
+          </aside>
+        `;
+      }
+
+      function renderGiftRow(person, gift, showStatusBadge) {
+        const isEditing = state.editingGiftId === gift.id;
+        const status = normalizeStatus(gift.status);
+        const statusBadgeClass =
+          status === "Eingepackt"
+            ? "bg-emerald-100 text-emerald-900 border-emerald-300"
+            : status === "Gekauft"
+            ? "bg-amber-100 text-amber-900 border-amber-300"
+            : "bg-[#f8efd9] text-stone-800 border-[#e2cfa7]";
+
+        if (isEditing) {
+          return `
+            <div class="p-3.5 rounded-2xl bg-[#fdfaf4] border border-[#dfcda9] space-y-3">
+              <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <input
+                  type="text"
+                  data-edit-gift-title="${escapeHtml(gift.id)}"
+                  value="${escapeHtml(gift.title)}"
+                  placeholder="Geschenkidee"
+                  class="sm:col-span-2 px-3 py-2 rounded-xl border border-[#d8c49e] bg-white text-sm font-medium"
+                />
+                <input
+                  type="text"
+                  data-edit-gift-price="${escapeHtml(gift.id)}"
+                  value="${escapeHtml(gift.price > 0 ? String(gift.price).replace(".", ",") : "")}"
+                  placeholder="Preis in \u20ac"
+                  class="px-3 py-2 rounded-xl border border-[#d8c49e] bg-white text-sm"
+                />
+              </div>
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <input
+                  type="text"
+                  data-edit-gift-link="${escapeHtml(gift.id)}"
+                  value="${escapeHtml(gift.link || "")}"
+                  placeholder="Shop-Link (optional)"
+                  class="px-3 py-2 rounded-xl border border-[#d8c49e] bg-white text-sm"
+                />
+                <input
+                  type="text"
+                  data-edit-gift-note="${escapeHtml(gift.id)}"
+                  value="${escapeHtml(gift.note || "")}"
+                  placeholder="Notiz (optional)"
+                  class="px-3 py-2 rounded-xl border border-[#d8c49e] bg-white text-sm"
+                />
+              </div>
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <label class="cursor-pointer px-3 py-1.5 rounded-xl bg-white border border-[#d8c49e] text-xs font-bold text-stone-700 hover:bg-[#f7efe0]">
+                  &#128247; Bild &auml;ndern
+                  <input type="file" accept="image/*" data-edit-gift-file="${escapeHtml(gift.id)}" class="hidden" />
+                </label>
+                <div class="flex items-center gap-2">
+                  <button type="button" data-cancel-edit-gift class="px-3 py-1.5 rounded-xl bg-stone-200 text-stone-800 text-xs font-bold">Abbrechen</button>
+                  <button type="button" data-save-edit-gift="${escapeHtml(gift.id)}" data-person-id="${escapeHtml(person.id)}" class="px-3.5 py-1.5 rounded-xl bg-amber-800 text-white text-xs font-bold">Speichern</button>
+                </div>
+              </div>
+            </div>
+          `;
+        }
+
+        const safeShopLink = safeUrl(gift.link);
+        const safeImg = safeUrl(gift.imageUrl);
+        const suggestedByDisplay = resolveDisplayName(gift.suggestedBy || "Benutzer");
+
+        return `
+          <div class="p-3.5 rounded-2xl bg-[#fdfaf4] border border-[#e6d8be] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div class="flex items-start gap-3 min-w-0 flex-1">
+              ${showStatusBadge
+                ? `<button
+                    type="button"
+                    data-cycle-status="${escapeHtml(gift.id)}"
+                    data-person-id="${escapeHtml(person.id)}"
+                    title="Status wechseln: Idee -> Gekauft -> Eingepackt"
+                    class="px-2.5 py-1 rounded-xl border text-xs font-extrabold flex-shrink-0 ${statusBadgeClass}"
+                  >
+                    ${escapeHtml(status)}
+                  </button>`
+                : ""}
+
+              ${safeImg
+                ? `<img src="${escapeHtml(safeImg)}" alt="${escapeHtml(gift.title)}" class="w-12 h-12 rounded-xl object-cover border border-[#e0d1b3] flex-shrink-0" />`
+                : ""}
+
+              <div class="min-w-0 flex-1">
+                <div class="flex items-center justify-between gap-2">
+                  <p class="text-sm font-bold text-stone-900 break-words ${showStatusBadge && status === "Eingepackt" ? "line-through text-stone-500" : ""}">${escapeHtml(gift.title)}</p>
+                  <span class="px-2.5 py-0.5 rounded-full bg-[#f3e6ca] text-stone-900 text-xs font-extrabold flex-shrink-0">${escapeHtml(formatEuro(gift.price))}</span>
+                </div>
+                ${gift.note ? `<p class="text-xs text-stone-600 mt-0.5 break-words">${escapeHtml(gift.note)}</p>` : ""}
+                <div class="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-xs text-stone-500">
+                  <div class="flex flex-wrap items-center gap-2.5">
+                    <span>Idee von ${escapeHtml(suggestedByDisplay)}</span>
+                    ${safeShopLink && !safeShopLink.startsWith("data:")
+                      ? `<a href="${escapeHtml(safeShopLink)}" target="_blank" rel="noopener noreferrer" class="font-bold text-amber-800 hover:underline">Zum Shop &#8599;</a>`
+                      : ""}
+                    <button type="button" data-start-edit-gift="${escapeHtml(gift.id)}" class="font-bold text-stone-700 hover:text-stone-950">Bearbeiten</button>
+                  </div>
+                  <button type="button" data-delete-gift="${escapeHtml(gift.id)}" data-person-id="${escapeHtml(person.id)}" class="font-semibold text-stone-500 hover:text-stone-700">L&ouml;schen</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+
+      function renderPersonRow(person, canSeeStatus) {
+        const isExpanded = Boolean(state.expandedPeople[person.id]);
+        const isEditingBudget = state.editingBudgetPersonId === person.id;
+        const isAddingGift = state.addingGiftPersonId === person.id;
+        const stats = getPersonStats(person, !canSeeStatus);
+        const safeAvatar = safeUrl(person.avatar);
+        const initial = (person.name || "?").trim().charAt(0).toUpperCase() || "?";
+        const sortedGifts = getSortedGifts(person.gifts, !canSeeStatus);
+
+        return `
+          <div class="rounded-2xl bg-white border border-[#e6d8be] shadow-2xs overflow-hidden">
+            <div class="p-4 flex items-center justify-between gap-3">
+              <div class="flex items-start gap-3.5 flex-1 min-w-0">
+                <button
+                  type="button"
+                  data-toggle-person="${escapeHtml(person.id)}"
+                  class="flex-shrink-0 focus:outline-none"
+                  aria-label="Details f&uuml;r ${escapeHtml(person.name)} umschalten"
+                >
+                  ${safeAvatar
+                    ? `<img src="${escapeHtml(safeAvatar)}" alt="${escapeHtml(person.name)}" class="w-12 h-12 rounded-full object-cover border border-[#decba7]" />`
+                    : `<div class="w-12 h-12 rounded-full bg-[#f3e3c2] border border-[#decba7] text-stone-800 font-extrabold text-base flex items-center justify-center">${escapeHtml(initial)}</div>`}
+                </button>
+
+                <div class="flex-1 min-w-0">
+                  <div class="flex items-center gap-1.5 min-w-0">
+                    <button
+                      type="button"
+                      data-toggle-person="${escapeHtml(person.id)}"
+                      class="flex items-center gap-1.5 min-w-0 text-left"
+                    >
+                      <span class="text-base font-extrabold text-stone-900 truncate">${escapeHtml(person.name)}</span>
+                      <span class="px-2 py-0.5 rounded-full bg-[#f7eedb] text-stone-700 text-[11px] font-bold flex-shrink-0 whitespace-nowrap">${stats.count} ${stats.count === 1 ? "Geschenk" : "Geschenke"}</span>
+                      <span class="text-xs text-stone-500 font-bold flex-shrink-0">${isExpanded ? "&#9650;" : "&#9660;"}</span>
+                    </button>
+                  </div>
+
+                  ${state.adminMode
+                    ? `<div class="mt-0.5">
+                        <button
+                          type="button"
+                          data-delete-person="${escapeHtml(person.id)}"
+                          class="text-[11px] font-medium text-stone-500 hover:text-stone-700 hover:underline leading-tight"
+                        >
+                          Person entfernen
+                        </button>
+                      </div>`
+                    : ""}
+
+                  <button
+                    type="button"
+                    data-toggle-person="${escapeHtml(person.id)}"
+                    class="w-full text-left mt-2 focus:outline-none"
+                  >
+                    ${canSeeStatus
+                      ? `
+                        <div class="w-full h-2 rounded-full bg-[#f2e8d5] overflow-hidden">
+                          <div class="h-full rounded-full bg-amber-700 transition-all duration-300" style="width: ${stats.percent}%"></div>
+                        </div>
+
+                        <div class="mt-1.5 text-xs text-stone-600 flex flex-wrap gap-x-2">
+                          <span>Ausgegeben: <strong class="text-stone-800">${escapeHtml(formatEuro(stats.spent))}</strong></span>
+                          <span>&middot;</span>
+                          <span>Offen: <strong class="text-stone-800">${escapeHtml(formatEuro(stats.open))}</strong></span>
+                        </div>
+                      `
+                      : `
+                        <div class="mt-1 text-xs text-stone-600">
+                          <span>Ideen-Summe: <strong class="text-stone-800">${escapeHtml(formatEuro(stats.open))}</strong></span>
+                        </div>
+                      `}
+                  </button>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                data-toggle-person="${escapeHtml(person.id)}"
+                class="text-right flex-shrink-0"
+              >
+                <div class="text-base font-extrabold text-stone-900">${escapeHtml(formatEuro(stats.budget))}</div>
+                <div class="text-[11px] text-stone-500 font-semibold">Budget</div>
+              </button>
+            </div>
+
+            ${isExpanded
+              ? `
+                <div class="px-4 pb-4 pt-2 border-t border-[#f0e5d1] bg-[#fffdf9] space-y-3">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div class="flex flex-wrap items-center gap-2">
+                      ${isEditingBudget
+                        ? `
+                          <input
+                            type="text"
+                            data-budget-input="${escapeHtml(person.id)}"
+                            value="${escapeHtml(person.budget > 0 ? String(person.budget).replace(".", ",") : "")}"
+                            placeholder="Budget in \u20ac"
+                            class="w-28 px-2.5 py-1.5 rounded-xl border border-[#d6c29c] bg-white text-xs font-bold"
+                          />
+                          <button type="button" data-save-budget="${escapeHtml(person.id)}" class="px-3 py-1.5 rounded-xl bg-amber-800 text-white text-xs font-bold">Speichern</button>
+                          <button type="button" data-cancel-budget class="px-2.5 py-1.5 rounded-xl bg-stone-200 text-stone-800 text-xs font-bold">Abbrechen</button>
+                        `
+                        : `
+                          <button type="button" data-edit-budget="${escapeHtml(person.id)}" class="px-3 py-1.5 rounded-xl bg-[#f5e7c8] hover:bg-[#ecd7ad] text-stone-900 text-xs font-bold">Budget &auml;ndern</button>
+                        `}
+
+                      <label class="cursor-pointer px-3 py-1.5 rounded-xl bg-white hover:bg-[#f8efe0] border border-[#dfd0b4] text-stone-800 text-xs font-bold">
+                        Bild w&auml;hlen
+                        <input type="file" accept="image/*" data-person-avatar-file="${escapeHtml(person.id)}" class="hidden" />
+                      </label>
+                    </div>
+                  </div>
+
+                  ${isAddingGift
+                    ? `
+                      <form data-add-gift-form="${escapeHtml(person.id)}" class="p-3.5 rounded-2xl bg-[#f9f1e1] border border-[#e2cfa9] space-y-2.5">
+                        <div class="text-xs font-extrabold text-stone-800">Neue Geschenkidee f&uuml;r ${escapeHtml(person.name)}</div>
+                        <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                          <input
+                            type="text"
+                            data-new-gift-title="${escapeHtml(person.id)}"
+                            required
+                            placeholder="Was schenken wir?"
+                            class="sm:col-span-2 px-3 py-2 rounded-xl border border-[#d8c49e] bg-white text-sm"
+                          />
+                          <input
+                            type="text"
+                            data-new-gift-price="${escapeHtml(person.id)}"
+                            placeholder="Preis (z. B. 25)"
+                            class="px-3 py-2 rounded-xl border border-[#d8c49e] bg-white text-sm"
+                          />
+                        </div>
+                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <input
+                            type="text"
+                            data-new-gift-link="${escapeHtml(person.id)}"
+                            placeholder="Shop-Link (optional)"
+                            class="px-3 py-2 rounded-xl border border-[#d8c49e] bg-white text-sm"
+                          />
+                          <input
+                            type="text"
+                            data-new-gift-note="${escapeHtml(person.id)}"
+                            placeholder="Notiz (optional)"
+                            class="px-3 py-2 rounded-xl border border-[#d8c49e] bg-white text-sm"
+                          />
+                        </div>
+                        <div class="flex flex-wrap items-center justify-between gap-2">
+                          <label class="cursor-pointer px-3 py-1.5 rounded-xl bg-white border border-[#d8c49e] text-xs font-bold text-stone-700">
+                            &#128247; Bild hinzuf&uuml;gen
+                            <input type="file" accept="image/*" data-new-gift-file="${escapeHtml(person.id)}" class="hidden" />
+                          </label>
+                          <div class="flex items-center gap-2">
+                            <button type="button" data-cancel-add-gift class="px-3 py-1.5 rounded-xl bg-stone-200 text-stone-800 text-xs font-bold">Abbrechen</button>
+                            <button type="submit" class="px-3.5 py-1.5 rounded-xl bg-amber-800 hover:bg-amber-900 text-white text-xs font-bold">Eintragen</button>
+                          </div>
+                        </div>
+                      </form>
+                    `
+                    : `
+                      <button
+                        type="button"
+                        data-open-add-gift="${escapeHtml(person.id)}"
+                        class="w-full py-2.5 px-4 rounded-xl bg-[#f7ebd2] hover:bg-[#efdcb6] border border-[#e3cea7] text-stone-900 text-sm font-extrabold"
+                      >
+                        + Geschenkidee f&uuml;r ${escapeHtml(person.name)} eintragen
+                      </button>
+                    `}
+
+                  <div class="space-y-2.5">
+                    ${sortedGifts.length > 0
+                      ? sortedGifts.map((gift) => renderGiftRow(person, gift, canSeeStatus)).join("")
+                      : `<p class="text-xs text-stone-500 italic py-1">Noch keine Geschenkideen eingetragen.</p>`}
+                  </div>
+                </div>
+              `
+              : ""}
+          </div>
+        `;
+      }
+
+      function render() {
+        const container = document.getElementById("app");
+        if (!container) return;
+
+        const currentEvent = getCurrentEvent();
+        const canSeeStatus = canUserSeeStatus(state.userName);
+        const eventStats = currentEvent ? getEventStats(currentEvent, !canSeeStatus) : { spent: 0, open: 0, budgetSum: 0 };
+
+        container.innerHTML = `
+          ${renderWelcomeNameModal()}
+          <div class="min-h-screen flex bg-[#f6efe2] text-stone-900">
+            ${renderSidebar(currentEvent)}
+
+            <div class="flex-1 flex flex-col min-w-0">
+              <header class="sticky top-0 z-20 bg-[#fbf7ef]/95 backdrop-blur border-b border-[#e5d8bf] px-4 py-3 flex items-center justify-between gap-3">
+                <div class="flex items-center gap-3 min-w-0">
+                  <button
+                    type="button"
+                    id="open-sidebar-btn"
+                    class="md:hidden px-3 py-2 rounded-xl bg-[#f3e3c2] text-stone-900 text-xs font-extrabold flex-shrink-0"
+                  >
+                    Men&uuml;
+                  </button>
+                  <div class="min-w-0">
+                    <div class="flex items-center gap-2">
+                      <span class="text-lg sm:text-xl flex-shrink-0">${sanitizeIcon(currentEvent?.icon, "&#127873;")}</span>
+                      <h2 class="text-lg sm:text-xl font-extrabold text-stone-900 truncate">${escapeHtml(currentEvent?.name || "GeschenkPlaner")}</h2>
+                    </div>
+                    <div class="text-xs text-stone-600 flex items-center gap-2 flex-wrap">
+                      ${currentEvent?.date ? `<span>${escapeHtml(formatGermanDate(currentEvent.date))}</span><span>&middot;</span>` : ""}
+                      <span id="sync-status-badge" class="font-bold text-amber-900">${escapeHtml(state.syncStatus)}</span>
+                      ${state.adminMode ? `<span>&middot;</span><span class="font-bold text-stone-700">Admin</span>` : ""}
+                      ${!canSeeStatus ? `<span>&middot;</span><span class="font-semibold text-stone-600">Ohne Status</span>` : ""}
+                    </div>
+                  </div>
+                </div>
+
+                <div
+                  id="online-users-badge"
+                  class="px-3 py-1.5 rounded-2xl bg-emerald-50 border border-emerald-200 text-left flex-shrink-0"
+                >
+                  ${renderOnlineUsersInner()}
+                </div>
+              </header>
+
+              <main class="flex-1 max-w-4xl w-full mx-auto p-4 sm:p-6 space-y-5">
+                <section class="rounded-2xl bg-white border border-[#e6d8be] p-4 sm:p-5 shadow-2xs">
+                  <div class="text-[11px] font-extrabold uppercase tracking-wider text-stone-500">Gesamt&uuml;bersicht</div>
+                  <div class="mt-1.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                    <div class="text-sm sm:text-base font-bold text-stone-900">
+                      ${canSeeStatus
+                        ? `Ausgegeben: <span>${escapeHtml(formatEuro(eventStats.spent))}</span>
+                           <span class="mx-1.5 text-stone-400">&middot;</span>
+                           Offen: <span>${escapeHtml(formatEuro(eventStats.open))}</span>`
+                        : `Ideen-Summe: <span>${escapeHtml(formatEuro(eventStats.open))}</span>`}
+                    </div>
+                    <div class="sm:text-right">
+                      <div class="text-xs text-stone-500 font-semibold">Summe Budgets</div>
+                      <div class="text-lg font-extrabold text-stone-900">${escapeHtml(formatEuro(eventStats.budgetSum))}</div>
+                    </div>
+                  </div>
+                </section>
+
+                ${state.adminMode
+                  ? `<form id="add-person-form" class="rounded-2xl bg-white border border-[#e6d8be] p-3.5 shadow-2xs flex flex-wrap sm:flex-nowrap gap-2.5">
+                      <input
+                        id="new-person-name"
+                        type="text"
+                        required
+                        placeholder="Person hinzuf&uuml;gen (z. B. Mama)"
+                        class="w-full sm:flex-1 min-w-0 px-3.5 py-2.5 rounded-xl border border-[#dfd0b4] bg-[#fdfaf4] text-sm font-medium focus:outline-none focus:ring-2 focus:ring-amber-600"
+                      />
+                      <button
+                        type="submit"
+                        class="w-full sm:w-auto px-4 py-2.5 rounded-xl bg-amber-800 hover:bg-amber-900 text-white text-sm font-extrabold flex-shrink-0"
+                      >
+                        Hinzuf&uuml;gen
+                      </button>
+                    </form>`
+                  : ""}
+
+                <section class="space-y-3.5">
+                  ${(currentEvent?.people || []).length > 0
+                    ? currentEvent.people.map((person) => renderPersonRow(person, canSeeStatus)).join("")
+                    : `<div class="rounded-2xl bg-white border border-dashed border-[#dcc9a6] p-8 text-center text-sm text-stone-500">Noch keine Personen f&uuml;r diesen Anlass angelegt.</div>`}
+                </section>
+              </main>
+            </div>
+          </div>
+        `;
+
+        attachEvents(currentEvent);
+      }
+
+      const pendingNewGiftImages = {};
+      const pendingEditGiftImages = {};
+
+      function attachEvents(currentEvent) {
+        if (state.welcomeModalOpen) {
+          document.getElementById("welcome-name-input")?.focus();
+        }
+
+        document.getElementById("welcome-name-form")?.addEventListener("submit", (e) => {
+          e.preventDefault();
+          const input = document.getElementById("welcome-name-input");
+          const entered = (input?.value || "").trim();
+          if (!entered) return;
+          markNameAsked();
+          state.welcomeModalOpen = false;
+          touchPresence(entered);
+          persistStore(true);
+          render();
+        });
+
+        document.getElementById("skip-welcome-name-btn")?.addEventListener("click", () => {
+          markNameAsked();
+          state.welcomeModalOpen = false;
+          touchPresence(state.userName || "Benutzer");
+          persistStore(true);
+          render();
+        });
+
+        document.getElementById("open-sidebar-btn")?.addEventListener("click", () => {
+          state.sidebarOpen = true;
+          render();
+        });
+
+        document.getElementById("close-sidebar-btn")?.addEventListener("click", () => {
+          state.sidebarOpen = false;
+          render();
+        });
+
+        document.getElementById("sidebar-backdrop")?.addEventListener("click", () => {
+          state.sidebarOpen = false;
+          render();
+        });
+
+        document.getElementById("save-username-btn")?.addEventListener("click", () => {
+          const input = document.getElementById("username-input");
+          const nextName = (input?.value || "").trim() || "Benutzer";
+          markNameAsked();
+          touchPresence(nextName);
+          persistStore(true);
+          render();
+        });
+
+        document.getElementById("username-input")?.addEventListener("keydown", (e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            document.getElementById("save-username-btn")?.click();
+          }
+        });
+
+        document.getElementById("toggle-admin-btn")?.addEventListener("click", () => {
+          if (state.adminMode) {
+            state.adminMode = false;
+            state.adminPinPromptOpen = false;
+            state.adminPinError = "";
+            state.editingAliasKey = null;
+            saveAdminMode(false);
+            render();
+          } else {
+            state.adminPinPromptOpen = !state.adminPinPromptOpen;
+            state.adminPinError = "";
+            render();
+            if (state.adminPinPromptOpen) {
+              document.getElementById("admin-pin-input")?.focus();
+            }
+          }
+        });
+
+        const submitAdminPin = () => {
+          const input = document.getElementById("admin-pin-input");
+          const entered = (input?.value || "").trim();
+          if (entered === ADMIN_PIN) {
+            state.adminMode = true;
+            state.adminPinPromptOpen = false;
+            state.adminPinError = "";
+            state.welcomeModalOpen = false;
+            markNameAsked();
+            touchPresence("Anna");
+            saveAdminMode(true);
+            persistStore(true);
+            render();
+          } else {
+            state.adminPinError = "Falsche PIN. Bitte erneut versuchen.";
+            render();
+            document.getElementById("admin-pin-input")?.focus();
+          }
+        };
+
+        document.getElementById("confirm-admin-pin-btn")?.addEventListener("click", submitAdminPin);
+        document.getElementById("admin-pin-input")?.addEventListener("keydown", (e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            submitAdminPin();
+          }
+        });
+
+        document.getElementById("add-permission-user-form")?.addEventListener("submit", (e) => {
+          e.preventDefault();
+          if (!state.adminMode) return;
+          const input = document.getElementById("perm-user-name-input");
+          const cleanName = (input?.value || "").trim();
+          const resolvedName = resolveDisplayName(cleanName);
+          const key = normalizeUserKey(resolvedName);
+          if (!resolvedName || !key) return;
+          unhideUserKey(key);
+          if (!state.store.userPermissions || typeof state.store.userPermissions !== "object") {
+            state.store.userPermissions = {};
+          }
+          if (!Object.prototype.hasOwnProperty.call(state.store.userPermissions, key)) {
+            state.store.userPermissions[key] = { seeStatus: false };
+          }
+          persistStore(true);
+          render();
+        });
+
+        document.querySelectorAll("[data-remove-admin-user]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            if (!state.adminMode) return;
+            const targetKey = normalizeUserKey(btn.getAttribute("data-remove-admin-user"));
+            const selfKey = normalizeUserKey(state.userName || "Anna");
+            if (!targetKey || targetKey === selfKey) return;
+            removeUserFromAdminList(targetKey);
+            persistStore(true);
+            render();
+          });
+        });
+
+        document.querySelectorAll("[data-start-edit-alias]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            if (!state.adminMode) return;
+            state.editingAliasKey = normalizeUserKey(btn.getAttribute("data-start-edit-alias"));
+            render();
+            document.querySelector(`[data-alias-input="${state.editingAliasKey}"]`)?.focus();
+          });
+        });
+
+        document.querySelectorAll("[data-cancel-alias]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            state.editingAliasKey = null;
+            render();
+          });
+        });
+
+        document.querySelectorAll("[data-save-alias]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            if (!state.adminMode) return;
+            const oldKey = normalizeUserKey(btn.getAttribute("data-save-alias"));
+            const input = document.querySelector(`[data-alias-input="${oldKey}"]`);
+            const nextName = (input?.value || "").trim();
+            if (oldKey && nextName) {
+              applyAliasMappingToStore(oldKey, nextName);
+              persistStore(true);
+            }
+            state.editingAliasKey = null;
+            render();
+          });
+        });
+
+        document.querySelectorAll("[data-alias-input]").forEach((input) => {
+          input.addEventListener("keydown", (e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              const key = normalizeUserKey(input.getAttribute("data-alias-input"));
+              document.querySelector(`[data-save-alias="${key}"]`)?.click();
+            }
+          });
+        });
+
+        document.querySelectorAll("[data-toggle-user-status]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            if (!state.adminMode) return;
+            const key = normalizeUserKey(btn.getAttribute("data-toggle-user-status"));
+            if (!key) return;
+            if (!state.store.userPermissions || typeof state.store.userPermissions !== "object") {
+              state.store.userPermissions = {};
+            }
+            const currentVal = state.store.userPermissions[key]?.seeStatus !== false;
+            state.store.userPermissions[key] = { seeStatus: !currentVal };
+            persistStore(true);
+            render();
+          });
+        });
+
+        document.querySelectorAll("[data-select-event]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            state.activeEventId = btn.getAttribute("data-select-event") || "";
+            state.sidebarOpen = false;
+            render();
+          });
+        });
+
+        document.querySelectorAll("[data-archive-event]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            if (!state.adminMode) return;
+            const id = btn.getAttribute("data-archive-event");
+            const ev = state.store.events.find((x) => x.id === id);
+            if (!ev) return;
+            ev.isArchived = true;
+            const nextActive = state.store.events.find((x) => !x.isArchived);
+            if (nextActive) state.activeEventId = nextActive.id;
+            persistStore(true);
+            render();
+          });
+        });
+
+        document.querySelectorAll("[data-unarchive-event]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            if (!state.adminMode) return;
+            const id = btn.getAttribute("data-unarchive-event");
+            const ev = state.store.events.find((x) => x.id === id);
+            if (!ev) return;
+            ev.isArchived = false;
+            state.activeEventId = ev.id;
+            persistStore(true);
+            render();
+          });
+        });
+
+        document.querySelectorAll("[data-delete-event]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            if (!state.adminMode || state.store.events.length <= 1) return;
+            const id = btn.getAttribute("data-delete-event");
+            state.store.events = state.store.events.filter((x) => x.id !== id);
+            if (state.activeEventId === id) {
+              state.activeEventId = state.store.events[0]?.id || "";
+            }
+            persistStore(true);
+            render();
+          });
+        });
+
+        document.getElementById("toggle-archive-btn")?.addEventListener("click", () => {
+          state.showArchive = !state.showArchive;
+          render();
+        });
+
+        document.getElementById("create-event-form")?.addEventListener("submit", (e) => {
+          e.preventDefault();
+          if (!state.adminMode) return;
+          const nameInput = document.getElementById("new-event-name");
+          const dateInput = document.getElementById("new-event-date");
+          const iconSelect = document.getElementById("new-event-icon");
+          const name = (nameInput?.value || "").trim();
+          if (!name) return;
+          const newEvent = {
+            id: makeId("event"),
+            name,
+            date: (dateInput?.value || "").trim(),
+            icon: sanitizeIcon(iconSelect?.value, "&#127873;"),
+            isArchived: false,
+            people: []
+          };
+          state.store.events.push(newEvent);
+          state.activeEventId = newEvent.id;
+          state.sidebarOpen = false;
+          persistStore(true);
+          render();
+        });
+
+        document.getElementById("add-person-form")?.addEventListener("submit", (e) => {
+          e.preventDefault();
+          if (!state.adminMode || !currentEvent) return;
+          const input = document.getElementById("new-person-name");
+          const name = (input?.value || "").trim();
+          if (!name) return;
+          const newPerson = {
+            id: makeId("person"),
+            name,
+            avatar: "",
+            budget: 0,
+            gifts: []
+          };
+          currentEvent.people.push(newPerson);
+          state.expandedPeople[newPerson.id] = true;
+          persistStore(true);
+          render();
+        });
+
+        document.querySelectorAll("[data-toggle-person]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const pid = btn.getAttribute("data-toggle-person");
+            if (!pid) return;
+            state.expandedPeople[pid] = !state.expandedPeople[pid];
+            render();
+          });
+        });
+
+        document.querySelectorAll("[data-edit-budget]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            state.editingBudgetPersonId = btn.getAttribute("data-edit-budget");
+            render();
+          });
+        });
+
+        document.querySelectorAll("[data-cancel-budget]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            state.editingBudgetPersonId = null;
+            render();
+          });
+        });
+
+        document.querySelectorAll("[data-save-budget]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const pid = btn.getAttribute("data-save-budget");
+            const person = (currentEvent?.people || []).find((p) => p.id === pid);
+            const input = document.querySelector(`[data-budget-input="${pid}"]`);
+            if (person && input) {
+              person.budget = parsePrice(input.value);
+              persistStore(true);
+            }
+            state.editingBudgetPersonId = null;
+            render();
+          });
+        });
+
+        document.querySelectorAll("[data-person-avatar-file]").forEach((input) => {
+          input.addEventListener("change", async () => {
+            const pid = input.getAttribute("data-person-avatar-file");
+            const person = (currentEvent?.people || []).find((p) => p.id === pid);
+            const file = input.files?.[0];
+            if (!person || !file) return;
+            const imgData = await shrinkImageFile(file, 160);
+            if (imgData) {
+              person.avatar = imgData;
+              persistStore(true);
+              render();
+            }
+          });
+        });
+
+        document.querySelectorAll("[data-delete-person]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            if (!state.adminMode || !currentEvent) return;
+            const pid = btn.getAttribute("data-delete-person");
+            currentEvent.people = currentEvent.people.filter((p) => p.id !== pid);
+            persistStore(true);
+            render();
+          });
+        });
+
+        document.querySelectorAll("[data-open-add-gift]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            state.addingGiftPersonId = btn.getAttribute("data-open-add-gift");
+            render();
+          });
+        });
+
+        document.querySelectorAll("[data-cancel-add-gift]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            state.addingGiftPersonId = null;
+            render();
+          });
+        });
+
+        document.querySelectorAll("[data-new-gift-file]").forEach((input) => {
+          input.addEventListener("change", async () => {
+            const pid = input.getAttribute("data-new-gift-file");
+            const file = input.files?.[0];
+            if (!pid || !file) return;
+            const imgData = await shrinkImageFile(file, 180);
+            if (imgData) {
+              pendingNewGiftImages[pid] = imgData;
+            }
+          });
+        });
+
+        document.querySelectorAll("[data-add-gift-form]").forEach((form) => {
+          form.addEventListener("submit", (e) => {
+            e.preventDefault();
+            const pid = form.getAttribute("data-add-gift-form");
+            const person = (currentEvent?.people || []).find((p) => p.id === pid);
+            if (!person) return;
+
+            const titleInput = form.querySelector(`[data-new-gift-title="${pid}"]`);
+            const priceInput = form.querySelector(`[data-new-gift-price="${pid}"]`);
+            const linkInput = form.querySelector(`[data-new-gift-link="${pid}"]`);
+            const noteInput = form.querySelector(`[data-new-gift-note="${pid}"]`);
+
+            const title = (titleInput?.value || "").trim();
+            if (!title) return;
+
+            person.gifts.unshift({
+              id: makeId("gift"),
+              title,
+              price: parsePrice(priceInput?.value || 0),
+              status: "Idee",
+              note: (noteInput?.value || "").trim(),
+              link: (linkInput?.value || "").trim(),
+              imageUrl: pendingNewGiftImages[pid] || "",
+              suggestedBy: resolveDisplayName(state.userName || "Benutzer")
+            });
+
+            delete pendingNewGiftImages[pid];
+            state.addingGiftPersonId = null;
+            state.expandedPeople[pid] = true;
+            persistStore(true);
+            render();
+          });
+        });
+
+        document.querySelectorAll("[data-cycle-status]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            if (!canUserSeeStatus(state.userName)) return;
+            const gid = btn.getAttribute("data-cycle-status");
+            const pid = btn.getAttribute("data-person-id");
+            const person = (currentEvent?.people || []).find((p) => p.id === pid);
+            const gift = (person?.gifts || []).find((g) => g.id === gid);
+            if (!gift) return;
+            const currentIdx = STATUS_ORDER.indexOf(normalizeStatus(gift.status));
+            gift.status = STATUS_ORDER[(currentIdx + 1) % STATUS_ORDER.length];
+            persistStore(true);
+            render();
+          });
+        });
+
+        document.querySelectorAll("[data-start-edit-gift]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            state.editingGiftId = btn.getAttribute("data-start-edit-gift");
+            render();
+          });
+        });
+
+        document.querySelectorAll("[data-cancel-edit-gift]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            state.editingGiftId = null;
+            render();
+          });
+        });
+
+        document.querySelectorAll("[data-edit-gift-file]").forEach((input) => {
+          input.addEventListener("change", async () => {
+            const gid = input.getAttribute("data-edit-gift-file");
+            const file = input.files?.[0];
+            if (!gid || !file) return;
+            const imgData = await shrinkImageFile(file, 180);
+            if (imgData) {
+              pendingEditGiftImages[gid] = imgData;
+            }
+          });
+        });
+
+        document.querySelectorAll("[data-save-edit-gift]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const gid = btn.getAttribute("data-save-edit-gift");
+            const pid = btn.getAttribute("data-person-id");
+            const person = (currentEvent?.people || []).find((p) => p.id === pid);
+            const gift = (person?.gifts || []).find((g) => g.id === gid);
+            if (!gift) return;
+
+            const titleEl = document.querySelector(`[data-edit-gift-title="${gid}"]`);
+            const priceEl = document.querySelector(`[data-edit-gift-price="${gid}"]`);
+            const linkEl = document.querySelector(`[data-edit-gift-link="${gid}"]`);
+            const noteEl = document.querySelector(`[data-edit-gift-note="${gid}"]`);
+
+            const nextTitle = (titleEl?.value || "").trim();
+            if (nextTitle) gift.title = nextTitle;
+            gift.price = parsePrice(priceEl?.value ?? gift.price);
+            gift.link = (linkEl?.value ?? gift.link ?? "").trim();
+            gift.note = (noteEl?.value ?? gift.note ?? "").trim();
+            if (pendingEditGiftImages[gid]) {
+              gift.imageUrl = pendingEditGiftImages[gid];
+              delete pendingEditGiftImages[gid];
+            }
+
+            state.editingGiftId = null;
+            persistStore(true);
+            render();
+          });
+        });
+
+        document.querySelectorAll("[data-delete-gift]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const gid = btn.getAttribute("data-delete-gift");
+            const pid = btn.getAttribute("data-person-id");
+            const person = (currentEvent?.people || []).find((p) => p.id === pid);
+            if (!person) return;
+            person.gifts = (person.gifts || []).filter((g) => g.id !== gid);
+            persistStore(true);
+            render();
+          });
+        });
+      }
+
+      if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", () => {
+          render();
+          initCloudSync();
+        });
+      } else {
+        render();
+        initCloudSync();
+      }
+    })();
+  </script>
+</body>
+</html>
+```
