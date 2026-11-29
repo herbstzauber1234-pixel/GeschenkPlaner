@@ -26,7 +26,9 @@
       const NAME_ASKED_KEY = "geschenkplaner_name_asked_v1";
       const UID_KEY = "geschenkplaner_uid_v1";
       const ADMIN_MODE_KEY = "geschenkplaner_admin_mode_v1";
+      const ACCESS_UNLOCKED_KEY = "geschenkplaner_access_unlocked_v1";
       const ADMIN_PIN = "3108";
+      const FAMILY_ACCESS_CODE = "familie2026";
 
       const firebaseConfig = {
         apiKey: "AIzaSyBCM1iWlLcAIkKGtP7G3_mR1Mrdk0Dqk10",
@@ -94,6 +96,28 @@
 
       function normalizeUserKey(name) {
         return String(name || "").trim().toLowerCase();
+      }
+
+      function normalizeAccessCode(code) {
+        return String(code || "").trim().toLowerCase();
+      }
+
+      function hasAccessUnlocked() {
+        try {
+          return localStorage.getItem(ACCESS_UNLOCKED_KEY) === "1";
+        } catch (err) {
+          return false;
+        }
+      }
+
+      function setAccessUnlocked(unlocked) {
+        try {
+          if (unlocked) {
+            localStorage.setItem(ACCESS_UNLOCKED_KEY, "1");
+          } else {
+            localStorage.removeItem(ACCESS_UNLOCKED_KEY);
+          }
+        } catch (err) {}
       }
 
       function getSortedGifts(gifts, hideStatusForUser = false) {
@@ -248,6 +272,7 @@
                       id: String(p.id || `person_${idx}_${pIdx}`),
                       name: String(p.name || "Person").trim() || "Person",
                       avatar: String(p.avatar || "").trim(),
+                      wishlistUrl: String(p.wishlistUrl || "").trim(),
                       budget: parsePrice(p.budget),
                       gifts
                     };
@@ -342,27 +367,40 @@
 
       const initialStore = loadLocalStore();
       const initialAdminMode = loadAdminMode();
+      const initialUnlocked = initialAdminMode || hasAccessUnlocked();
+      if (initialAdminMode && !initialUnlocked) {
+        setAccessUnlocked(true);
+      }
       const initialName = initialAdminMode ? "Anna" : getOrCreateUserName();
-      const shouldPromptWelcomeName = !initialAdminMode && !hasAskedNameBefore() && normalizeUserKey(initialName) === "benutzer";
+      const shouldPromptWelcomeName = initialUnlocked && !initialAdminMode && !hasAskedNameBefore() && normalizeUserKey(initialName) === "benutzer";
 
       const state = {
         uid: getOrCreateUid(),
         userName: initialName,
+        accessUnlocked: initialUnlocked,
+        accessError: "",
         welcomeModalOpen: shouldPromptWelcomeName,
         adminMode: initialAdminMode,
         store: initialStore,
         activeEventId: initialStore.events[0]?.id || "",
+        currentView: "home",
         expandedPeople: { [initialStore.events[0]?.people?.[0]?.id || ""]: true },
         sidebarOpen: false,
         showArchive: false,
         editingBudgetPersonId: null,
+        editingWishlistPersonId: null,
+        copyingPersonId: null,
+        copyTargetEventId: "",
+        copyResetStatus: true,
+        copyFeedbackMessage: "",
         addingGiftPersonId: null,
         editingGiftId: null,
         editingAliasKey: null,
         adminPinPromptOpen: false,
         adminPinError: "",
         syncStatus: "Lokal",
-        isApplyingRemote: false
+        isApplyingRemote: false,
+        cloudStarted: false
       };
 
       let firestoreDocRef = null;
@@ -666,6 +704,8 @@
       }
 
       function initCloudSync() {
+        if (!state.accessUnlocked || state.cloudStarted) return;
+        state.cloudStarted = true;
         try {
           if (!window.firebase || !window.firebase.firestore) {
             state.syncStatus = "Lokal";
@@ -753,6 +793,7 @@
           );
 
           setInterval(() => {
+            if (!state.accessUnlocked) return;
             touchPresence();
             if (firestoreDocRef) {
               firestoreDocRef
@@ -811,6 +852,45 @@
           reader.onerror = () => resolve("");
           reader.readAsDataURL(file);
         });
+      }
+
+      function renderAccessLockScreen() {
+        return `
+          <div class="min-h-screen flex items-center justify-center p-4 bg-[#f6efe2] text-stone-900">
+            <form id="family-access-form" class="w-full max-w-sm rounded-3xl bg-[#fbf7ef] border border-[#e2d3b5] p-6 shadow-xl space-y-4">
+              <div class="flex items-center gap-3">
+                <div class="w-11 h-11 rounded-2xl bg-[#f2e5cb] border border-[#dfcda9] flex items-center justify-center text-xl flex-shrink-0">&#128274;</div>
+                <div>
+                  <h1 class="text-base font-extrabold text-stone-900">GeschenkPlaner gesch&uuml;tzt</h1>
+                  <p class="text-xs text-stone-600">Bitte Zugangscode f&uuml;r die Familie eingeben.</p>
+                </div>
+              </div>
+
+              <div>
+                <label for="family-code-input" class="block text-[11px] font-bold uppercase tracking-wider text-stone-500 mb-1.5">Zugangscode</label>
+                <input
+                  id="family-code-input"
+                  type="password"
+                  required
+                  autocomplete="current-password"
+                  placeholder="Zugangscode eingeben..."
+                  class="w-full px-3.5 py-2.5 rounded-xl border border-[#d9c7a4] bg-white text-sm font-semibold text-stone-900 focus:outline-none focus:ring-2 focus:ring-amber-700"
+                />
+              </div>
+
+              ${state.accessError
+                ? `<p class="text-xs font-semibold text-stone-700 bg-[#f6ebd5] border border-[#e0caa0] rounded-xl px-3 py-2">${escapeHtml(state.accessError)}</p>`
+                : ""}
+
+              <button
+                type="submit"
+                class="w-full py-2.5 px-4 rounded-xl bg-amber-800 hover:bg-amber-900 text-white text-xs font-extrabold tracking-wide"
+              >
+                Bereich &ouml;ffnen
+              </button>
+            </form>
+          </div>
+        `;
       }
 
       function renderWelcomeNameModal() {
@@ -1043,11 +1123,19 @@
 
             <div class="flex-1 overflow-y-auto p-4 space-y-5">
               <div>
+                <button
+                  type="button"
+                  id="sidebar-home-btn"
+                  class="w-full mb-3 flex items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-xs font-extrabold border transition-colors ${state.currentView === "home" ? "bg-amber-800 text-white border-amber-900" : "bg-white hover:bg-[#f5ebd6] text-stone-800 border-[#dfd0b4]"}"
+                >
+                  <span>&#127968; Startseite (Alle Anl&auml;sse)</span>
+                  <span>&#8594;</span>
+                </button>
                 <div class="text-[11px] font-bold uppercase tracking-wider text-stone-500 mb-2">Anl&auml;sse</div>
                 <div class="space-y-1.5">
                   ${activeEvents
                     .map((ev) => {
-                      const isSelected = currentEvent && currentEvent.id === ev.id;
+                      const isSelected = state.currentView === "event" && currentEvent && currentEvent.id === ev.id;
                       return `
                         <div class="flex items-center justify-between gap-1 rounded-xl px-3 py-2.5 ${isSelected ? "bg-[#f3dfb6] text-stone-950 font-bold shadow-xs" : "hover:bg-[#f5ebd6] text-stone-700"}">
                           <button type="button" data-select-event="${escapeHtml(ev.id)}" class="flex items-center gap-2.5 flex-1 min-w-0 text-left">
@@ -1128,6 +1216,150 @@
                 : ""}
             </div>
           </aside>
+        `;
+      }
+
+      function renderEventSelectionHome(canSeeStatus) {
+        const activeEvents = (state.store.events || []).filter((e) => !e.isArchived);
+        const archivedEvents = (state.store.events || []).filter((e) => e.isArchived);
+        const icons = [
+          "&#127873;",
+          "&#127876;",
+          "&#127874;",
+          "&#128118;",
+          "&#128141;",
+          "&#127891;",
+          "&#127799;",
+          "&#129346;"
+        ];
+
+        return `
+          <main class="flex-1 max-w-4xl w-full mx-auto p-4 sm:p-6 space-y-6">
+            <section class="rounded-3xl bg-white border border-[#e6d8be] p-5 sm:p-6 shadow-2xs">
+              <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <div class="text-[11px] font-extrabold uppercase tracking-wider text-amber-800">Willkommen, ${escapeHtml(resolveDisplayName(state.userName || "Benutzer"))}</div>
+                  <h2 class="text-xl sm:text-2xl font-extrabold text-stone-900 mt-0.5">Welchen Anlass m&ouml;chtest du planen?</h2>
+                  <p class="text-xs sm:text-sm text-stone-600 mt-1">W&auml;hle einen Anlass aus, um Personen, Wunschlisten und Geschenkideen zu sehen.</p>
+                </div>
+              </div>
+            </section>
+
+            <section class="space-y-3">
+              <div class="flex items-center justify-between">
+                <h3 class="text-xs font-extrabold uppercase tracking-wider text-stone-500">Aktive Anl&auml;sse (${activeEvents.length})</h3>
+              </div>
+
+              ${activeEvents.length > 0
+                ? `<div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    ${activeEvents
+                      .map((ev) => {
+                        const stats = getEventStats(ev, !canSeeStatus);
+                        const peopleCount = (ev.people || []).length;
+                        const giftCount = (ev.people || []).reduce((acc, p) => acc + (p.gifts || []).length, 0);
+                        return `
+                          <div class="rounded-3xl bg-white border border-[#e6d8be] hover:border-amber-600/70 transition-all shadow-2xs overflow-hidden flex flex-col justify-between">
+                            <button
+                              type="button"
+                              data-select-event="${escapeHtml(ev.id)}"
+                              class="p-5 text-left w-full flex-1 flex flex-col justify-between gap-4 hover:bg-[#fffdf8] transition-colors"
+                            >
+                              <div class="flex items-start justify-between gap-3">
+                                <div class="flex items-center gap-3 min-w-0">
+                                  <div class="w-12 h-12 rounded-2xl bg-[#f5e7c8] border border-[#e3cfa7] flex items-center justify-center text-2xl flex-shrink-0">
+                                    ${sanitizeIcon(ev.icon, "&#127873;")}
+                                  </div>
+                                  <div class="min-w-0">
+                                    <div class="text-base sm:text-lg font-extrabold text-stone-900 truncate">${escapeHtml(ev.name)}</div>
+                                    <div class="text-xs text-stone-500 font-medium mt-0.5">
+                                      ${ev.date ? escapeHtml(formatGermanDate(ev.date)) : "Kein Datum festgelegt"}
+                                    </div>
+                                  </div>
+                                </div>
+                                <span class="px-2.5 py-1 rounded-xl bg-[#f7eedb] text-amber-900 text-xs font-extrabold flex-shrink-0">
+                                  &Ouml;ffnen &#8594;
+                                </span>
+                              </div>
+
+                              <div class="pt-3 border-t border-[#f1e7d4] flex items-center justify-between gap-2 text-xs">
+                                <div class="text-stone-600 font-semibold">
+                                  <span>${peopleCount} ${peopleCount === 1 ? "Person" : "Personen"}</span>
+                                  <span class="mx-1.5 text-stone-300">&middot;</span>
+                                  <span>${giftCount} ${giftCount === 1 ? "Idee" : "Ideen"}</span>
+                                </div>
+                                <div class="font-extrabold text-stone-900">
+                                  ${canSeeStatus
+                                    ? `${escapeHtml(formatEuro(stats.spent))} / ${escapeHtml(formatEuro(stats.budgetSum))}`
+                                    : `Budget: ${escapeHtml(formatEuro(stats.budgetSum))}`}
+                                </div>
+                              </div>
+                            </button>
+                          </div>
+                        `;
+                      })
+                      .join("")}
+                  </div>`
+                : `<div class="rounded-2xl bg-white border border-dashed border-[#dcc9a6] p-8 text-center text-sm text-stone-500">Noch keine aktiven Anl&auml;sse vorhanden.</div>`}
+            </section>
+
+            ${state.adminMode
+              ? `<section class="rounded-3xl bg-[#fbf7ef] border border-[#e5d8bf] p-5 space-y-3">
+                  <div class="text-xs font-extrabold uppercase tracking-wider text-stone-600">Neuen Anlass anlegen</div>
+                  <form id="home-create-event-form" class="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+                    <input
+                      id="home-new-event-name"
+                      type="text"
+                      required
+                      placeholder="Name des Anlasses (z. B. Geburtstag Papa)"
+                      class="sm:col-span-6 px-3.5 py-2.5 rounded-xl border border-[#dfd0b4] bg-white text-sm font-medium focus:outline-none focus:ring-2 focus:ring-amber-600"
+                    />
+                    <input
+                      id="home-new-event-date"
+                      type="date"
+                      class="sm:col-span-3 px-3 py-2.5 rounded-xl border border-[#dfd0b4] bg-white text-xs text-stone-700 focus:outline-none focus:ring-2 focus:ring-amber-600"
+                    />
+                    <select
+                      id="home-new-event-icon"
+                      class="sm:col-span-1 px-2.5 py-2.5 rounded-xl border border-[#dfd0b4] bg-white text-sm"
+                    >
+                      ${icons.map((ic) => `<option value="${ic}">${ic}</option>`).join("")}
+                    </select>
+                    <button
+                      type="submit"
+                      class="sm:col-span-2 py-2.5 px-4 rounded-xl bg-amber-800 hover:bg-amber-900 text-white text-xs font-extrabold tracking-wide"
+                    >
+                      + Anlegen
+                    </button>
+                  </form>
+                </section>`
+              : ""}
+
+            ${archivedEvents.length > 0
+              ? `<section class="space-y-2.5">
+                  <div class="text-xs font-extrabold uppercase tracking-wider text-stone-500">Archivierte Anl&auml;sse (${archivedEvents.length})</div>
+                  <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    ${archivedEvents
+                      .map(
+                        (ev) => `
+                          <div class="rounded-2xl bg-[#f5eee1] border border-[#e2d4b7] p-3.5 flex items-center justify-between gap-2">
+                            <button type="button" data-select-event="${escapeHtml(ev.id)}" class="flex items-center gap-2.5 min-w-0 text-left flex-1">
+                              <span class="text-lg flex-shrink-0">${sanitizeIcon(ev.icon, "&#127873;")}</span>
+                              <div class="min-w-0">
+                                <div class="text-sm font-bold text-stone-800 truncate">${escapeHtml(ev.name)}</div>
+                                ${ev.date ? `<div class="text-[11px] text-stone-500">${escapeHtml(formatGermanDate(ev.date))}</div>` : ""}
+                              </div>
+                            </button>
+                            ${state.adminMode
+                              ? `<button type="button" data-unarchive-event="${escapeHtml(ev.id)}" class="px-2.5 py-1.5 rounded-xl bg-white border border-[#dfd0b4] text-xs font-bold text-stone-800 flex-shrink-0">Aktivieren</button>`
+                              : ""}
+                          </div>
+                        `
+                      )
+                      .join("")}
+                  </div>
+                </section>`
+              : ""}
+          </main>
         `;
       }
 
@@ -1238,9 +1470,13 @@
       function renderPersonRow(person, canSeeStatus) {
         const isExpanded = Boolean(state.expandedPeople[person.id]);
         const isEditingBudget = state.editingBudgetPersonId === person.id;
+        const isEditingWishlist = state.editingWishlistPersonId === person.id;
+        const isCopyingPerson = state.copyingPersonId === person.id;
         const isAddingGift = state.addingGiftPersonId === person.id;
+        const otherEvents = (state.store.events || []).filter((ev) => ev.id !== state.activeEventId);
         const stats = getPersonStats(person, !canSeeStatus);
         const safeAvatar = safeUrl(person.avatar);
+        const safeWishlist = safeUrl(person.wishlistUrl);
         const initial = (person.name || "?").trim().charAt(0).toUpperCase() || "?";
         const sortedGifts = getSortedGifts(person.gifts, !canSeeStatus);
 
@@ -1271,6 +1507,19 @@
                       <span class="text-xs text-stone-500 font-bold flex-shrink-0">${isExpanded ? "&#9650;" : "&#9660;"}</span>
                     </button>
                   </div>
+
+                  ${safeWishlist && !safeWishlist.startsWith("data:")
+                    ? `<div class="mt-1">
+                        <a
+                          href="${escapeHtml(safeWishlist)}"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-900 text-[11px] font-bold"
+                        >
+                          &#128279; Amazon-Wunschliste &#8599;
+                        </a>
+                      </div>`
+                    : ""}
 
                   ${state.adminMode
                     ? `<div class="mt-0.5">
@@ -1345,8 +1594,56 @@
                         Bild w&auml;hlen
                         <input type="file" accept="image/*" data-person-avatar-file="${escapeHtml(person.id)}" class="hidden" />
                       </label>
+
+                      ${isEditingWishlist
+                        ? `
+                          <input
+                            type="url"
+                            data-wishlist-input="${escapeHtml(person.id)}"
+                            value="${escapeHtml(person.wishlistUrl || "")}"
+                            placeholder="https://www.amazon.de/hz/wishlist/..."
+                            class="w-56 sm:w-64 px-2.5 py-1.5 rounded-xl border border-[#d6c29c] bg-white text-xs font-medium"
+                          />
+                          <button type="button" data-save-wishlist="${escapeHtml(person.id)}" class="px-3 py-1.5 rounded-xl bg-amber-800 text-white text-xs font-bold">Speichern</button>
+                          <button type="button" data-cancel-wishlist class="px-2.5 py-1.5 rounded-xl bg-stone-200 text-stone-800 text-xs font-bold">Abbrechen</button>
+                        `
+                        : `
+                          <button type="button" data-edit-wishlist="${escapeHtml(person.id)}" class="px-3 py-1.5 rounded-xl bg-white hover:bg-[#f8efe0] border border-[#dfd0b4] text-stone-800 text-xs font-bold">
+                            &#128279; ${safeWishlist ? "Wunschliste &auml;ndern" : "Amazon-Wunschliste"}
+                          </button>
+                        `}
+
+                      ${state.adminMode && otherEvents.length > 0
+                        ? `<button type="button" data-open-copy-person="${escapeHtml(person.id)}" class="px-3 py-1.5 rounded-xl bg-white hover:bg-[#f8efe0] border border-[#dfd0b4] text-stone-800 text-xs font-bold">
+                            &#128203; In Anlass kopieren
+                          </button>`
+                        : ""}
                     </div>
                   </div>
+
+                  ${state.adminMode && isCopyingPerson && otherEvents.length > 0
+                    ? `
+                      <div class="p-3 rounded-2xl bg-[#f7eedc] border border-[#dfc99e] space-y-2.5">
+                        <div class="text-xs font-extrabold text-stone-900">${escapeHtml(person.name)} inkl. Wunschliste &amp; Ideen kopieren nach:</div>
+                        <div class="flex flex-col sm:flex-row gap-2">
+                          <select
+                            data-copy-target-select="${escapeHtml(person.id)}"
+                            class="flex-1 px-3 py-1.5 rounded-xl border border-[#d6c29c] bg-white text-xs font-bold text-stone-900"
+                          >
+                            ${otherEvents.map((ev) => `<option value="${escapeHtml(ev.id)}" ${state.copyTargetEventId === ev.id ? "selected" : ""}>${escapeHtml(ev.name)}${ev.date ? ` (${escapeHtml(formatGermanDate(ev.date))})` : ""}</option>`).join("")}
+                          </select>
+                          <label class="inline-flex items-center gap-1.5 text-xs text-stone-700 font-semibold px-1">
+                            <input type="checkbox" data-copy-reset-status="${escapeHtml(person.id)}" ${state.copyResetStatus ? "checked" : ""} class="rounded border-stone-400" />
+                            Status auf &bdquo;Idee&ldquo; setzen
+                          </label>
+                        </div>
+                        <div class="flex items-center justify-end gap-2">
+                          <button type="button" data-cancel-copy-person class="px-3 py-1.5 rounded-xl bg-stone-200 text-stone-800 text-xs font-bold">Abbrechen</button>
+                          <button type="button" data-confirm-copy-person="${escapeHtml(person.id)}" class="px-3.5 py-1.5 rounded-xl bg-amber-800 hover:bg-amber-900 text-white text-xs font-bold">Jetzt kopieren</button>
+                        </div>
+                      </div>
+                    `
+                    : ""}
 
                   ${isAddingGift
                     ? `
@@ -1419,8 +1716,15 @@
         const container = document.getElementById("app");
         if (!container) return;
 
+        if (!state.accessUnlocked) {
+          container.innerHTML = renderAccessLockScreen();
+          attachAccessEvents();
+          return;
+        }
+
         const currentEvent = getCurrentEvent();
         const canSeeStatus = canUserSeeStatus(state.userName);
+        const isHomeView = state.currentView === "home";
         const eventStats = currentEvent ? getEventStats(currentEvent, !canSeeStatus) : { spent: 0, open: 0, budgetSum: 0 };
 
         container.innerHTML = `
@@ -1430,7 +1734,7 @@
 
             <div class="flex-1 flex flex-col min-w-0">
               <header class="sticky top-0 z-20 bg-[#fbf7ef]/95 backdrop-blur border-b border-[#e5d8bf] px-4 py-3 flex items-center justify-between gap-3">
-                <div class="flex items-center gap-3 min-w-0">
+                <div class="flex items-center gap-2.5 min-w-0">
                   <button
                     type="button"
                     id="open-sidebar-btn"
@@ -1438,13 +1742,23 @@
                   >
                     Men&uuml;
                   </button>
+                  ${!isHomeView
+                    ? `<button
+                        type="button"
+                        id="header-home-btn"
+                        title="Zur&uuml;ck zur Anlass-Auswahl"
+                        class="px-2.5 py-1.5 rounded-xl bg-white hover:bg-[#f5ebd6] border border-[#dfd0b4] text-stone-800 text-xs font-extrabold flex-shrink-0"
+                      >
+                        &#8592; Anl&auml;sse
+                      </button>`
+                    : ""}
                   <div class="min-w-0">
                     <div class="flex items-center gap-2">
-                      <span class="text-lg sm:text-xl flex-shrink-0">${sanitizeIcon(currentEvent?.icon, "&#127873;")}</span>
-                      <h2 class="text-lg sm:text-xl font-extrabold text-stone-900 truncate">${escapeHtml(currentEvent?.name || "GeschenkPlaner")}</h2>
+                      <span class="text-lg sm:text-xl flex-shrink-0">${isHomeView ? "&#127873;" : sanitizeIcon(currentEvent?.icon, "&#127873;")}</span>
+                      <h2 class="text-lg sm:text-xl font-extrabold text-stone-900 truncate">${isHomeView ? "Anlass w&auml;hlen" : escapeHtml(currentEvent?.name || "GeschenkPlaner")}</h2>
                     </div>
                     <div class="text-xs text-stone-600 flex items-center gap-2 flex-wrap">
-                      ${currentEvent?.date ? `<span>${escapeHtml(formatGermanDate(currentEvent.date))}</span><span>&middot;</span>` : ""}
+                      ${!isHomeView && currentEvent?.date ? `<span>${escapeHtml(formatGermanDate(currentEvent.date))}</span><span>&middot;</span>` : ""}
                       <span id="sync-status-badge" class="font-bold text-amber-900">${escapeHtml(state.syncStatus)}</span>
                       ${state.adminMode ? `<span>&middot;</span><span class="font-bold text-stone-700">Admin</span>` : ""}
                       ${!canSeeStatus ? `<span>&middot;</span><span class="font-semibold text-stone-600">Ohne Status</span>` : ""}
@@ -1452,15 +1766,27 @@
                   </div>
                 </div>
 
-                <div
-                  id="online-users-badge"
-                  class="px-3 py-1.5 rounded-2xl bg-emerald-50 border border-emerald-200 text-left flex-shrink-0"
-                >
-                  ${renderOnlineUsersInner()}
+                <div class="flex items-center gap-2 flex-shrink-0">
+                  <button
+                    type="button"
+                    id="lock-access-btn"
+                    title="Ansicht sperren"
+                    class="px-2.5 py-1.5 rounded-xl bg-[#f3e5c8] hover:bg-[#ead6ae] border border-[#dfc99e] text-stone-800 text-[11px] font-bold"
+                  >
+                    Sperren
+                  </button>
+                  <div
+                    id="online-users-badge"
+                    class="px-3 py-1.5 rounded-2xl bg-emerald-50 border border-emerald-200 text-left"
+                  >
+                    ${renderOnlineUsersInner()}
+                  </div>
                 </div>
               </header>
 
-              <main class="flex-1 max-w-4xl w-full mx-auto p-4 sm:p-6 space-y-5">
+              ${isHomeView
+                ? renderEventSelectionHome(canSeeStatus)
+                : `<main class="flex-1 max-w-4xl w-full mx-auto p-4 sm:p-6 space-y-5">
                 <section class="rounded-2xl bg-white border border-[#e6d8be] p-4 sm:p-5 shadow-2xs">
                   <div class="text-[11px] font-extrabold uppercase tracking-wider text-stone-500">Gesamt&uuml;bersicht</div>
                   <div class="mt-1.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
@@ -1479,21 +1805,56 @@
                 </section>
 
                 ${state.adminMode
-                  ? `<form id="add-person-form" class="rounded-2xl bg-white border border-[#e6d8be] p-3.5 shadow-2xs flex flex-wrap sm:flex-nowrap gap-2.5">
-                      <input
-                        id="new-person-name"
-                        type="text"
-                        required
-                        placeholder="Person hinzuf&uuml;gen (z. B. Mama)"
-                        class="w-full sm:flex-1 min-w-0 px-3.5 py-2.5 rounded-xl border border-[#dfd0b4] bg-[#fdfaf4] text-sm font-medium focus:outline-none focus:ring-2 focus:ring-amber-600"
-                      />
-                      <button
-                        type="submit"
-                        class="w-full sm:w-auto px-4 py-2.5 rounded-xl bg-amber-800 hover:bg-amber-900 text-white text-sm font-extrabold flex-shrink-0"
-                      >
-                        Hinzuf&uuml;gen
-                      </button>
-                    </form>`
+                  ? `<div class="space-y-2.5">
+                      <form id="add-person-form" class="rounded-2xl bg-white border border-[#e6d8be] p-3.5 shadow-2xs flex flex-wrap sm:flex-nowrap gap-2.5">
+                        <input
+                          id="new-person-name"
+                          type="text"
+                          required
+                          placeholder="Person hinzuf&uuml;gen (z. B. Mama)"
+                          class="w-full sm:flex-1 min-w-0 px-3.5 py-2.5 rounded-xl border border-[#dfd0b4] bg-[#fdfaf4] text-sm font-medium focus:outline-none focus:ring-2 focus:ring-amber-600"
+                        />
+                        <button
+                          type="submit"
+                          class="w-full sm:w-auto px-4 py-2.5 rounded-xl bg-amber-800 hover:bg-amber-900 text-white text-sm font-extrabold flex-shrink-0"
+                        >
+                          Hinzuf&uuml;gen
+                        </button>
+                      </form>
+
+                      ${(currentEvent?.people || []).length > 0 && (state.store.events || []).filter((ev) => ev.id !== currentEvent.id).length > 0
+                        ? `<div class="rounded-2xl bg-[#fbf6ec] border border-[#e5d6b8] p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                            <div class="text-xs font-bold text-stone-800">
+                              Alle ${(currentEvent?.people || []).length} Personen inkl. W&uuml;nsche in anderen Anlass kopieren:
+                            </div>
+                            <div class="flex flex-wrap items-center gap-2">
+                              <select
+                                id="bulk-copy-target-event"
+                                class="px-2.5 py-1.5 rounded-xl border border-[#d8c49e] bg-white text-xs font-bold text-stone-900"
+                              >
+                                ${(state.store.events || [])
+                                  .filter((ev) => ev.id !== currentEvent.id)
+                                  .map((ev) => `<option value="${escapeHtml(ev.id)}">${escapeHtml(ev.name)}${ev.date ? ` (${escapeHtml(formatGermanDate(ev.date))})` : ""}</option>`)
+                                  .join("")}
+                              </select>
+                              <button
+                                type="button"
+                                id="bulk-copy-people-btn"
+                                class="px-3 py-1.5 rounded-xl bg-stone-800 hover:bg-stone-900 text-white text-xs font-bold"
+                              >
+                                Alle kopieren
+                              </button>
+                            </div>
+                          </div>`
+                        : ""}
+
+                      ${state.copyFeedbackMessage
+                        ? `<div class="rounded-xl bg-emerald-50 border border-emerald-200 px-3.5 py-2 text-xs font-bold text-emerald-900 flex items-center justify-between gap-2">
+                            <span>${escapeHtml(state.copyFeedbackMessage)}</span>
+                            <button type="button" id="dismiss-copy-feedback" class="text-emerald-800 hover:underline">OK</button>
+                          </div>`
+                        : ""}
+                    </div>`
                   : ""}
 
                 <section class="space-y-3.5">
@@ -1501,7 +1862,7 @@
                     ? currentEvent.people.map((person) => renderPersonRow(person, canSeeStatus)).join("")
                     : `<div class="rounded-2xl bg-white border border-dashed border-[#dcc9a6] p-8 text-center text-sm text-stone-500">Noch keine Personen f&uuml;r diesen Anlass angelegt.</div>`}
                 </section>
-              </main>
+              </main>`}
             </div>
           </div>
         `;
@@ -1512,22 +1873,55 @@
       const pendingNewGiftImages = {};
       const pendingEditGiftImages = {};
 
+      function attachAccessEvents() {
+        document.getElementById("family-code-input")?.focus();
+
+        document.getElementById("family-access-form")?.addEventListener("submit", (e) => {
+          e.preventDefault();
+          const input = document.getElementById("family-code-input");
+          const entered = normalizeAccessCode(input?.value || "");
+          if (entered === normalizeAccessCode(FAMILY_ACCESS_CODE)) {
+            state.accessUnlocked = true;
+            state.accessError = "";
+            setAccessUnlocked(true);
+            const currentName = getOrCreateUserName();
+            if (!state.adminMode && !hasAskedNameBefore() && normalizeUserKey(currentName) === "benutzer") {
+              state.welcomeModalOpen = true;
+            }
+            render();
+            initCloudSync();
+          } else {
+            state.accessError = "Der Zugangscode stimmt nicht.";
+            render();
+          }
+        });
+      }
+
       function attachEvents(currentEvent) {
         if (state.welcomeModalOpen) {
           document.getElementById("welcome-name-input")?.focus();
         }
 
-        document.getElementById("welcome-name-form")?.addEventListener("submit", (e) => {
-          e.preventDefault();
-          const input = document.getElementById("welcome-name-input");
-          const entered = (input?.value || "").trim();
-          if (!entered) return;
-          markNameAsked();
-          state.welcomeModalOpen = false;
-          touchPresence(entered);
-          persistStore(true);
+        document.getElementById("lock-access-btn")?.addEventListener("click", () => {
+          state.adminMode = false;
+          state.adminPinPromptOpen = false;
+          state.sidebarOpen = false;
+          state.accessUnlocked = false;
+          state.currentView = "home";
+          state.accessError = "";
+          saveAdminMode(false);
+          setAccessUnlocked(false);
           render();
         });
+
+        const goHomeView = () => {
+          state.currentView = "home";
+          state.sidebarOpen = false;
+          render();
+        };
+
+        document.getElementById("header-home-btn")?.addEventListener("click", goHomeView);
+        document.getElementById("sidebar-home-btn")?.addEventListener("click", goHomeView);
 
         document.getElementById("skip-welcome-name-btn")?.addEventListener("click", () => {
           markNameAsked();
@@ -1591,6 +1985,8 @@
           const entered = (input?.value || "").trim();
           if (entered === ADMIN_PIN) {
             state.adminMode = true;
+            state.accessUnlocked = true;
+            setAccessUnlocked(true);
             state.adminPinPromptOpen = false;
             state.adminPinError = "";
             state.welcomeModalOpen = false;
@@ -1599,6 +1995,7 @@
             saveAdminMode(true);
             persistStore(true);
             render();
+            initCloudSync();
           } else {
             state.adminPinError = "Falsche PIN. Bitte erneut versuchen.";
             render();
@@ -1704,6 +2101,7 @@
         document.querySelectorAll("[data-select-event]").forEach((btn) => {
           btn.addEventListener("click", () => {
             state.activeEventId = btn.getAttribute("data-select-event") || "";
+            state.currentView = "event";
             state.sidebarOpen = false;
             render();
           });
@@ -1731,6 +2129,7 @@
             if (!ev) return;
             ev.isArchived = false;
             state.activeEventId = ev.id;
+            state.currentView = "event";
             persistStore(true);
             render();
           });
@@ -1772,7 +2171,31 @@
           };
           state.store.events.push(newEvent);
           state.activeEventId = newEvent.id;
+          state.currentView = "event";
           state.sidebarOpen = false;
+          persistStore(true);
+          render();
+        });
+
+        document.getElementById("home-create-event-form")?.addEventListener("submit", (e) => {
+          e.preventDefault();
+          if (!state.adminMode) return;
+          const nameInput = document.getElementById("home-new-event-name");
+          const dateInput = document.getElementById("home-new-event-date");
+          const iconSelect = document.getElementById("home-new-event-icon");
+          const name = (nameInput?.value || "").trim();
+          if (!name) return;
+          const newEvent = {
+            id: makeId("event"),
+            name,
+            date: (dateInput?.value || "").trim(),
+            icon: sanitizeIcon(iconSelect?.value, "&#127873;"),
+            isArchived: false,
+            people: []
+          };
+          state.store.events.push(newEvent);
+          state.activeEventId = newEvent.id;
+          state.currentView = "event";
           persistStore(true);
           render();
         });
@@ -1787,6 +2210,7 @@
             id: makeId("person"),
             name,
             avatar: "",
+            wishlistUrl: "",
             budget: 0,
             gifts: []
           };
@@ -1833,19 +2257,143 @@
           });
         });
 
-        document.querySelectorAll("[data-person-avatar-file]").forEach((input) => {
-          input.addEventListener("change", async () => {
-            const pid = input.getAttribute("data-person-avatar-file");
+        document.querySelectorAll("[data-edit-wishlist]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            state.editingWishlistPersonId = btn.getAttribute("data-edit-wishlist");
+            render();
+            document.querySelector(`[data-wishlist-input="${state.editingWishlistPersonId}"]`)?.focus();
+          });
+        });
+
+        document.querySelectorAll("[data-cancel-wishlist]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            state.editingWishlistPersonId = null;
+            render();
+          });
+        });
+
+        document.querySelectorAll("[data-save-wishlist]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const pid = btn.getAttribute("data-save-wishlist");
             const person = (currentEvent?.people || []).find((p) => p.id === pid);
-            const file = input.files?.[0];
-            if (!person || !file) return;
-            const imgData = await shrinkImageFile(file, 160);
-            if (imgData) {
-              person.avatar = imgData;
+            const input = document.querySelector(`[data-wishlist-input="${pid}"]`);
+            if (person && input) {
+              person.wishlistUrl = String(input.value || "").trim();
               persistStore(true);
-              render();
+            }
+            state.editingWishlistPersonId = null;
+            render();
+          });
+        });
+
+        document.querySelectorAll("[data-wishlist-input]").forEach((input) => {
+          input.addEventListener("keydown", (e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              const pid = input.getAttribute("data-wishlist-input");
+              document.querySelector(`[data-save-wishlist="${pid}"]`)?.click();
             }
           });
+        });
+
+        const clonePersonToEvent = (sourcePerson, targetEvent, resetGiftStatus = true) => {
+          if (!sourcePerson || !targetEvent) return;
+          if (!Array.isArray(targetEvent.people)) {
+            targetEvent.people = [];
+          }
+          const clonedGifts = (sourcePerson.gifts || []).map((g) => ({
+            id: makeId("gift"),
+            title: String(g.title || "Geschenkidee"),
+            price: parsePrice(g.price),
+            status: resetGiftStatus ? "Idee" : normalizeStatus(g.status),
+            note: String(g.note || ""),
+            link: String(g.link || ""),
+            imageUrl: String(g.imageUrl || ""),
+            suggestedBy: String(g.suggestedBy || resolveDisplayName(state.userName || "Benutzer"))
+          }));
+
+          const clonedPerson = {
+            id: makeId("person"),
+            name: String(sourcePerson.name || "Person"),
+            avatar: String(sourcePerson.avatar || ""),
+            wishlistUrl: String(sourcePerson.wishlistUrl || ""),
+            budget: parsePrice(sourcePerson.budget),
+            gifts: clonedGifts
+          };
+
+          targetEvent.people.push(clonedPerson);
+          state.expandedPeople[clonedPerson.id] = true;
+        };
+
+        document.querySelectorAll("[data-open-copy-person]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            if (!state.adminMode) return;
+            const pid = btn.getAttribute("data-open-copy-person");
+            const otherEvents = (state.store.events || []).filter((ev) => ev.id !== currentEvent?.id);
+            state.copyingPersonId = state.copyingPersonId === pid ? null : pid;
+            if (!state.copyTargetEventId || !otherEvents.some((ev) => ev.id === state.copyTargetEventId)) {
+              state.copyTargetEventId = otherEvents[0]?.id || "";
+            }
+            render();
+          });
+        });
+
+        document.querySelectorAll("[data-cancel-copy-person]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            state.copyingPersonId = null;
+            render();
+          });
+        });
+
+        document.querySelectorAll("[data-copy-target-select]").forEach((sel) => {
+          sel.addEventListener("change", () => {
+            state.copyTargetEventId = sel.value || "";
+          });
+        });
+
+        document.querySelectorAll("[data-copy-reset-status]").forEach((chk) => {
+          chk.addEventListener("change", () => {
+            state.copyResetStatus = Boolean(chk.checked);
+          });
+        });
+
+        document.querySelectorAll("[data-confirm-copy-person]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            if (!state.adminMode || !currentEvent) return;
+            const pid = btn.getAttribute("data-confirm-copy-person");
+            const sourcePerson = (currentEvent.people || []).find((p) => p.id === pid);
+            const selectEl = document.querySelector(`[data-copy-target-select="${pid}"]`);
+            const resetEl = document.querySelector(`[data-copy-reset-status="${pid}"]`);
+            const targetId = selectEl?.value || state.copyTargetEventId;
+            const targetEvent = (state.store.events || []).find((ev) => ev.id === targetId);
+            if (!sourcePerson || !targetEvent) return;
+
+            const shouldReset = resetEl ? Boolean(resetEl.checked) : state.copyResetStatus;
+            clonePersonToEvent(sourcePerson, targetEvent, shouldReset);
+            state.copyingPersonId = null;
+            state.copyFeedbackMessage = `${sourcePerson.name} wurde inkl. Ideen in „${targetEvent.name}“ kopiert.`;
+            persistStore(true);
+            render();
+          });
+        });
+
+        document.getElementById("bulk-copy-people-btn")?.addEventListener("click", () => {
+          if (!state.adminMode || !currentEvent) return;
+          const selectEl = document.getElementById("bulk-copy-target-event");
+          const targetId = selectEl?.value || "";
+          const targetEvent = (state.store.events || []).find((ev) => ev.id === targetId);
+          const sourcePeople = currentEvent.people || [];
+          if (!targetEvent || sourcePeople.length === 0) return;
+
+          sourcePeople.forEach((p) => clonePersonToEvent(p, targetEvent, true));
+          state.copyFeedbackMessage = `Alle ${sourcePeople.length} Personen wurden inkl. Wünsche in „${targetEvent.name}“ kopiert.`;
+          persistStore(true);
+          render();
+        });
+
+        document.getElementById("dismiss-copy-feedback")?.addEventListener("click", () => {
+          state.copyFeedbackMessage = "";
+          render();
         });
 
         document.querySelectorAll("[data-delete-person]").forEach((btn) => {
